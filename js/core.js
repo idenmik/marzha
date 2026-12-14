@@ -2,7 +2,7 @@
 // Один и тот же файл используют интерфейс, сборщик (tools/core.mjs) и исполнитель (core.mjs).
 // Правится только здесь, копии делает tools/sync.mjs.
 
-export const CORE_VERSION = 1;
+export const CORE_VERSION = 2;
 
 export const DEFAULT_SETTINGS = {
   v: 1,
@@ -234,24 +234,28 @@ export function minPrice(cost, fees, t) {
 }
 
 const without = (t, ...keys) => ({ ...t, ...Object.fromEntries(keys.map((k) => [k, { value: 0, src: 'off' }])) });
+const modelsOf = (product) => Object.entries(product.fees || {}).filter(([, f]) => f?.length);
+
+// Минимум по самой дорогой модели работы. p: null — цель недостижима хотя бы в одной модели.
+function worstMin(models, cost, t) {
+  let best = { p: 0, m: null };
+  for (const [m, f] of models) {
+    const p = minPrice(cost, f, t);
+    if (p == null) return { p: null, m };
+    if (p > best.p) best = { p, m };
+  }
+  return best;
+}
 
 // Полный расчёт товара. Если товар продаётся по нескольким моделям, минимум берём по самой дорогой.
 export function calc(product, ctx) {
   const t = termsOf(product, ctx.settings);
   const cost = costOf(product.sku, { ...ctx, product });
-  const models = Object.entries(product.fees || {}).filter(([, f]) => f?.length);
+  const models = modelsOf(product);
   const out = { sku: product.sku, terms: t, cost, min: null, minNoPromo: null, minBoost: null, zero: null, model: null, fees: null, now: null };
   if (!cost) return { ...out, why: 'cost' };
   if (!models.length) return { ...out, why: 'fees' };
-  const worst = (tt) => {
-    let best = { p: 0, m: null };
-    for (const [m, f] of models) {
-      const p = minPrice(cost.value, f, tt);
-      if (p == null) return { p: null, m };
-      if (p > best.p) best = { p, m };
-    }
-    return best;
-  };
+  const worst = (tt) => worstMin(models, cost.value, tt);
   const full = worst(t);
   out.min = full.p;
   out.model = full.m;
@@ -263,6 +267,48 @@ export function calc(product, ctx) {
   if (full.p == null) out.why = 'target';
   if (pos(product.price)) out.now = breakdown(product.price, cost.value, out.fees, t);
   return out;
+}
+
+// ---------- буст и акции под цель ----------
+// Ставка буста продаж – процент от цены продажи, Маркет берёт его с доставленного заказа.
+// Аукцион второй цены: списывают не больше ставки, поэтому считать по полной ставке – с запасом.
+
+// Самая большая ставка буста (%, вниз до сотых), при которой на цене price цель ещё выполняется.
+// Буст показов, невыкупы, упаковка и налог остаются как в условиях t. 0 – места под буст нет. null – не посчитать.
+export function maxBoost(price, cost, fees, t) {
+  if (!pos(price) || !pos(cost)) return null;
+  const g = gap(price, cost, fees, { ...t, boost: { value: 0, src: 'off' } });
+  return Math.max(0, Math.floor((g / price) * 10000 + 1e-6) / 100);
+}
+
+// То же для товара: по самой дорогой модели работы
+export function boostRoom(product, c, price) {
+  if (!c?.cost || !pos(price)) return null;
+  let room = null;
+  for (const [, f] of modelsOf(product)) { const b = maxBoost(price, c.cost.value, f, c.terms); if (room == null || b < room) room = b; }
+  return room;
+}
+
+// Лесенка: при какой ставке буста какая самая низкая цена ещё держит цель.
+// Это и есть «минимум для акций»: ниже него Маркет не должен опускать цену товара в акции.
+export const BOOST_STEPS = [0, 2, 4, 6, 8, 10, 12, 15, 20];
+export function floorsByBoost(product, c, steps = BOOST_STEPS) {
+  if (!c?.cost) return null;
+  const models = modelsOf(product);
+  if (!models.length) return null;
+  return Object.fromEntries(steps.map((b) => [String(b), worstMin(models, c.cost.value, { ...c.terms, boost: { value: b, src: 'own' } }).p]));
+}
+
+// «Что если»: свой себес, цена или ставка буста для одного товара. Ничего не сохраняет.
+export function whatIf(product, ctx, { cost, price, boost } = {}) {
+  const s = { ...DEFAULT_SETTINGS, ...ctx.settings };
+  const own = { ...(s.sku?.[product.sku] || {}) };
+  if (pos(cost)) own.cost = cost;
+  if (isNum(boost) && boost >= 0) own.boostPct = boost;
+  const settings = { ...s, sku: { ...s.sku, [product.sku]: own } };
+  const p = pos(price) ? { ...product, price } : product;
+  const c = calc(p, { ...ctx, settings });
+  return { p, c, room: boostRoom(p, c, p.price), floors: floorsByBoost(p, c) };
 }
 
 // ---------- совет по цене ----------
@@ -404,6 +450,7 @@ export function computeAll(products, ctx) {
 export function aiSummary(rows, { settings, limits, status, now }) {
   const s = { ...DEFAULT_SETTINGS, ...settings };
   return {
+    'версия_формул': CORE_VERSION,
     'обновлено': now,
     'данные_маркета_от': status?.updated || null,
     'настройки': {
@@ -427,11 +474,21 @@ export function aiSummary(rows, { settings, limits, status, now }) {
       'прибыль_процент_от_цены': c.now ? r2(c.now.pctPrice) : null,
       'буст_продаж_процент': r2(c.terms.boost.value),
       'буст_показов_руб_на_штуку': r2(c.terms.shows.value),
+      'невыкупы_руб_на_штуку': r2(c.terms.loss.value),
+      'упаковка_руб_на_штуку': r2(c.terms.extra),
+      'цель_процент': c.terms.pct,
+      'цель_от': c.terms.mode === 'cost' ? 'себестоимости' : 'цены продажи',
+      'модель_работы_для_минимума': c.model,
       'лучшая_цена_на_маркете': p.comp?.market ?? null,
       'магазин_с_лучшей_ценой': p.comp?.marketIsUs ? 'это наш магазин' : p.comp?.marketShop ?? null,
       'лучшая_цена_вне_маркета': p.comp?.outside ?? null,
       'площадка_вне_маркета': p.comp?.outsideName ?? null,
       'порог_выгодной_цены': p.green ?? null,
+      'макс_ставка_буста_при_цене_сейчас': boostRoom(p, c, p.price),
+      'совет_макс_ставка_буста': pos(a.price) ? boostRoom(p, c, a.price) : null,
+      'минимальная_цена_при_ставке_буста': floorsByBoost(p, c),
+      'минимум_для_акций_в_кабинете': p.minPromo ?? null,
+      'акции': (p.promos || []).map((x) => ({ 'название': x.name ?? null, 'до': x.to ?? null, 'участвуем': !!x.in, 'порог_цены': x.max ?? null, 'наша_цена_в_акции': x.price ?? null, 'вывод': promoVerdict(x, p, c).text })),
       'остаток': p.stock ?? null,
       'продажи_30_дней': p.s30?.ordered ?? null,
       'показы_30_дней': p.s30?.shows ?? null,
