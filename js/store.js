@@ -1,5 +1,5 @@
 // Данные: живое хранилище в двух приватных репах или демо в памяти. Оба с одинаковыми методами.
-import { DEFAULT_LIMITS, DEFAULT_SETTINGS } from './core.js';
+import { DEFAULT_LIMITS, DEFAULT_SETTINGS, attachVerified } from './core.js';
 import { Repo } from './gh.js';
 import { addDays, today } from './ui.js';
 
@@ -42,15 +42,19 @@ export class Live {
     const D = (p) => this.data.getJSON(p).then((r) => r?.data ?? null);
     const E = (p) => this.exec.getJSON(p).then((r) => r?.data ?? null);
     this.months = new Set(lastMonths(4));
-    const [cat, status, shop, h, settings, batches, limits, decisions, state, journal, plist] = await Promise.all([
+    const [cat, status, shop, h, settings, batches, limits, decisions, state, journal, plist, rlist] = await Promise.all([
       D('market/products.json'), D('status.json'), D('market/shop.json'), this.days([...this.months]),
       E('settings.json'), E('batches.json'), E('limits.json'), E('decisions.json'), E('state.json'),
-      Promise.all(lastMonths(3).map((m) => E(`journal/${m}.json`))), this.data.list('proposals'),
+      Promise.all(lastMonths(3).map((m) => E(`journal/${m}.json`))), this.data.list('proposals'), this.data.list('research').catch(() => []),
     ]);
     const names = plist.map((f) => f.name).filter((f) => /^[\w.-]+\.json$/.test(f)).sort().reverse().slice(0, 15);
     const proposals = await Promise.all(names.map(async (f) => {
       try { return { file: f, data: await D(`proposals/${f}`) }; } catch { return { file: f, data: null }; }
     }));
+    // проверки конкурентов ассистентом: хватит последних 40 файлов, старше двух недель всё равно не берутся
+    const rnames = (rlist || []).map((f) => f.name).filter((f) => /^[\w.-]+\.json$/.test(f)).sort().reverse().slice(0, 40);
+    const research = await Promise.all(rnames.map(async (f) => { try { return { file: f, data: await D(`research/${f}`) }; } catch { return { file: f, data: null }; } }));
+    attachVerified(cat?.products || [], research, today());
     const entries = journal.flatMap((j) => j?.entries || []);
     return {
       products: freshPrices(cat?.products || [], entries, status?.parts?.catalog?.ok), meta: cat?.meta || {}, status: status || {}, shop: shop || {}, ...h, proposals,

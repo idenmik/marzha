@@ -97,6 +97,14 @@ export function advBtn(S, { p, a }) {
   return `<button class="btn small" data-act="cart" data-sku="${esc(p.sku)}" data-to="${s.price}" ${s.partial ? `title="До ${rub(a.price)} за один шаг нельзя: лимит ${pct(S.db.limits.maxStepPct)}"` : ''}>Поставить ${rub(s.price)}</button>`;
 }
 
+// Что ассистент нашёл у продавцов настоящего товара
+function verifiedBox(p) {
+  const v = p.verified;
+  if (!v) return p.comp?.market && !p.comp.marketIsUs ? '<p class="note">Цену конкурента из отчёта Маркета ассистент ещё не проверял. Там бывают подделки, поэтому снижать по ней Маржа не советует.</p>' : '';
+  const row = (y) => `<li><span class="dot ${y.verdict === 'оригинал' ? 'good' : y.verdict === 'подделка' ? 'bad' : ''}"></span><span><strong>${esc(y.name || 'продавец')}</strong>${y.price ? ` – ${rub(y.price)}` : ''}${y.years != null ? `, на Маркете ${esc(String(y.years).replace('.', ','))} г.` : ''}, ${esc(y.verdict)}${y.why ? `<br><span class="quiet">${esc(y.why)}</span>` : ''}${y.link ? ` <a href="${esc(y.link)}" target="_blank" rel="noopener noreferrer">открыть</a>` : ''}</span></li>`;
+  return `<section><h2>Конкуренты, проверенные ассистентом</h2><p>${v.price ? `Самая низкая цена настоящего товара – <strong>${rub(v.price)}</strong>${v.seller ? ` у «${esc(v.seller)}»` : ''}.` : 'Других продавцов настоящего товара ассистент не нашёл.'} Проверено ${date(v.checked)}.${v.note ? ` ${esc(v.note)}` : ''}</p><ul class="plain">${v.sellers.map(row).join('')}</ul></section>`;
+}
+
 // ---------- карточка ----------
 export function product(S, sku) {
   const r = S.by.get(sku);
@@ -113,6 +121,7 @@ export function product(S, sku) {
     ${ruler({ zero: c.zero, min: c.min, price: p.price, rival: R?.price, green: p.green, big: true })}
     <div class="say"><div><h2>${esc(a.title)}</h2><p>${esc(a.text)}</p>${a.price != null && s.partial ? `<p class="quiet">До ${rub(a.price)} за один раз нельзя: шаг ограничен ${pct(S.db.limits.maxStepPct)}. Первый шаг – ${rub(s.price)}.</p>` : ''}</div>${advBtn(S, r)}</div>
   </section>
+  ${verifiedBox(p)}
   <div class="cols">
     <section><h2>Куда уходит цена</h2>${split(c)}</section>
     <section><h2>Минимальная цена</h2>${scen(r)}

@@ -92,13 +92,21 @@ test('советы', () => {
   assert.equal(run(product({ price: 2000 }), s).a.action, 'raise');
   assert.equal(run(product({ price: 2000 }), s).a.price, 2347);
   assert.match(run(product({ price: 1200 }), s).a.title, /убыток/);
+  // по непроверенной цене из отчёта Маркета не снижаем: там бывают подделки
   let r = run(product({ comp: { market: 2600, marketShop: 'X' } }), s).a;
+  assert.deepEqual([r.action, r.price, r.level], ['check', null, 2]);
+  assert.match(run(product({ comp: { market: 1500, marketShop: 'X' } }), s).a.text, /подделка/);
+  // по проверенной – как раньше
+  const v = (price, o = {}) => product({ comp: { market: 1500, marketShop: 'Паль' }, verified: { price, seller: 'Y', checked: '2026-12-14', sellers: [] }, ...o });
+  r = run(v(2600), s).a;
   assert.deepEqual([r.action, r.price], ['lower', 2600]);
-  r = run(product({ comp: { market: 2600 }, green: 2500 }), s).a;
+  assert.match(r.text, /[Пп]роверенный продавец «Y»/);
+  r = run(v(2600, { green: 2500 }), s).a;
   assert.deepEqual([r.action, r.price], ['lower', 2500]);
-  r = run(product({ comp: { market: 2600 }, green: 2100 }), s).a;
+  r = run(v(2600, { green: 2100 }), s).a;
   assert.equal(r.price, 2600, 'порог Маркета ниже минимума — не опускаемся к нему');
-  assert.equal(run(product({ comp: { market: 2000 } }), s).a.action, 'wait');
+  assert.equal(run(v(2000), s).a.action, 'wait');
+  assert.equal(run(v(null), s).a.action, 'ok', 'настоящих продавцов, кроме нас, нет – дешёвая паль не считается');
   r = run(product({ price: 2500, comp: { market: 3000 } }), s).a;
   assert.deepEqual([r.action, r.price], ['raise', 3000]);
   assert.equal(run(product({ comp: { market: 2000, marketIsUs: true } }), s).a.action, 'ok');
@@ -242,4 +250,23 @@ test('сводка для ассистента: новые поля сходят
   assert.equal(r['минимум_для_акций_в_кабинете'], 2000);
   assert.equal(r['акции'][0]['вывод'], 'Не входить: нужна цена до 2 500 ₽, а минимум 2 556 ₽');
   assert.deepEqual([r['цель_процент'], r['цель_от'], r['модель_работы_для_минимума'], r['невыкупы_руб_на_штуку'], r['упаковка_руб_на_штуку']], [25, 'цены продажи', 'FBS', 0, 0]);
+});
+
+test('проверенные цены конкурентов: проверка файла и свежесть', () => {
+  const item = (o = {}) => ({ sku: 'A', checked: '2026-12-10', price: 5000, seller: 'Y', link: 'https://market.yandex.ru/x', sellers: [{ name: 'Y', price: 5000, years: 4, verdict: 'оригинал', why: 'официальный дистрибьютор' }, { name: 'Z', price: 1900, verdict: 'подделка', why: 'в 3 раза дешевле, из-за рубежа' }], ...o });
+  assert.deepEqual(C.parseResearch({ items: [item()] }).errors, []);
+  const bad = (o) => C.parseResearch({ items: [item(o)] }).errors.join();
+  assert.match(bad({ checked: '10.12.2026' }), /ГГГГ-ММ-ДД/);
+  assert.match(bad({ price: 4000 }), /одного из продавцов с вердиктом «оригинал»/);
+  assert.match(bad({ link: 'javascript:alert(1)' }), /ссылка/);
+  assert.match(bad({ sellers: [] }), /sellers/);
+  assert.deepEqual(C.parseResearch({ items: [item({ price: null, link: null, sellers: [{ name: 'Z', price: 1900, verdict: 'подделка' }] })] }).errors, [], 'настоящих не нашёл – тоже результат');
+  assert.match(C.parseResearch({}).errors.join(), /items/);
+  const ps = [{ sku: 'A' }, { sku: 'B', verified: { price: 1 } }];
+  const files = [{ file: '20261201-1000.json', data: { items: [item({ checked: '2026-12-01', price: 4800, sellers: [{ name: 'Y', price: 4800, verdict: 'оригинал' }] })] } }, { file: '20261210-1000.json', data: { items: [item()] } }];
+  assert.equal(C.attachVerified(ps, files, '2026-12-14'), 1);
+  assert.equal(ps[0].verified.price, 5000, 'берём самую свежую проверку');
+  assert.equal(ps[1].verified, undefined, 'устаревшее снимается');
+  C.attachVerified(ps, files, '2026-12-30');
+  assert.equal(ps[0].verified, undefined, 'старше двух недель не берём');
 });

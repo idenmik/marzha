@@ -316,13 +316,62 @@ export function whatIf(product, ctx, { cost, price, boost } = {}) {
 export const rub = (x) => `${Math.round(x).toLocaleString('ru-RU').replace(/\s/g, '\u00a0')}\u00a0₽`;
 const pc = (x) => `${(Math.round(x * 10) / 10).toLocaleString('ru-RU')}%`;
 
+// Конкурент. Сначала проверенный ассистентом продавец настоящего товара (product.verified, см. attachVerified),
+// потом лучшая цена из отчёта Маркета. Ей не верим вслепую: часто это подделка в разы дешевле.
 export function rival(product) {
+  const v = product.verified;
+  if (v) return pos(v.price) ? { price: v.price, where: v.seller ? `проверенный продавец «${v.seller}»` : 'проверенный продавец', verified: true, link: v.link || null } : null;
   const c = product.comp || {};
   const list = [];
   if (pos(c.market) && !c.marketIsUs) list.push({ price: c.market, where: c.marketShop ? `магазин «${c.marketShop}» на Маркете` : 'другой магазин на Маркете' });
   if (!list.length && pos(c.outside)) list.push({ price: c.outside, where: c.outsideName ? `площадка «${c.outsideName}»` : 'другая площадка' });
   if (!list.length && pos(c.lowest) && !c.marketIsUs) list.push({ price: c.lowest, where: 'лучшая цена на рынке' });
-  return list[0] || null;
+  return list[0] ? { ...list[0], verified: false, link: null } : null;
+}
+
+// ---------- проверенные цены конкурентов ----------
+// Ассистент сам ищет продавцов настоящего товара и присылает файл research/<id>.json:
+// { id, created, by, items: [{ sku, checked: 'ГГГГ-ММ-ДД', price, seller, link, note, sellers: [{ name, price, years, verdict, why, link }] }] }
+// price – самая низкая цена настоящего товара у надёжного продавца. null – настоящих продавцов, кроме нас, не нашёл.
+export const VERIFIED_DAYS = 14;
+export const VERDICTS = ['оригинал', 'подделка', 'не ясно'];
+const day = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x) && !Number.isNaN(Date.parse(x));
+const url = (x) => typeof x === 'string' && /^https:\/\/[^\s"'<>]+$/.test(x);
+const text = (x, n) => String(x ?? '').trim().slice(0, n);
+export function parseResearch(x) {
+  const e = [], items = [], seen = new Set();
+  if (!x || typeof x !== 'object' || !Array.isArray(x.items) || !x.items.length) return { errors: ['В файле нет списка items'], items };
+  for (const it of x.items.slice(0, 100)) {
+    const sku = text(it?.sku, 80);
+    if (!sku) { e.push('Есть строка без sku'); continue; }
+    if (seen.has(sku)) { e.push(`Товар ${sku} повторяется`); continue; }
+    seen.add(sku);
+    const price = it.price == null ? null : num(it.price);
+    if (it.price != null && !pos(price)) { e.push(`${sku}: price – число больше нуля или null`); continue; }
+    if (!day(it.checked)) { e.push(`${sku}: checked – дата проверки ГГГГ-ММ-ДД`); continue; }
+    if (price != null && !url(it.link)) { e.push(`${sku}: нужна ссылка link на предложение проверенного продавца`); continue; }
+    const sellers = (Array.isArray(it.sellers) ? it.sellers : []).slice(0, 30).map((y) => ({ name: text(y?.name, 80), price: num(y?.price), years: num(y?.years), verdict: VERDICTS.includes(y?.verdict) ? y.verdict : 'не ясно', why: text(y?.why, 300), link: url(y?.link) ? y.link : null }));
+    if (!sellers.length) { e.push(`${sku}: в sellers нет ни одного проверенного продавца`); continue; }
+    if (price != null && !sellers.some((y) => y.verdict === 'оригинал' && y.price != null && Math.abs(y.price - price) < 1)) { e.push(`${sku}: price должна быть ценой одного из продавцов с вердиктом «оригинал»`); continue; }
+    items.push({ sku, checked: it.checked, price: price == null ? null : Math.round(price), seller: text(it.seller, 80), link: url(it.link) ? it.link : null, note: text(it.note, 500), sellers });
+  }
+  return { errors: e, items };
+}
+
+// Свежие проверенные цены → product.verified. files: [{ file, data }]. Берём самую позднюю проверку каждого товара.
+export function attachVerified(products, files, today, days = VERIFIED_DAYS) {
+  const best = new Map();
+  for (const f of [...(files || [])].sort((a, b) => (a.file < b.file ? -1 : 1))) {
+    if (!f?.data) continue;
+    for (const it of parseResearch(f.data).items) {
+      const age = (Date.parse(today) - Date.parse(it.checked)) / 864e5;
+      if (age < 0 || age > days) continue;
+      const was = best.get(it.sku);
+      if (!was || it.checked >= was.checked) best.set(it.sku, { ...it, file: f.file });
+    }
+  }
+  for (const p of products) { const v = best.get(p.sku); if (v) p.verified = v; else delete p.verified; }
+  return best.size;
 }
 
 export function advise(product, c, ctx) {
@@ -349,6 +398,13 @@ export function advise(product, c, ctx) {
     return a('ok', 0, 'Цена в порядке', 'Цен конкурентов по товару нет, минимум соблюдён.');
   }
   const meet = R.price - (s.undercutRub || 0);
+  const fake = !R.verified && (R.price < price * 0.7 || R.price < c.cost.value) ? ' Цена подозрительно низкая: возможно, это подделка.' : '';
+  if (price > R.price && !R.verified) {
+    // по непроверенной цене не снижаем: сначала ассистент ищет продавцов настоящего товара
+    const left = breakdown(R.price, c.cost.value, c.fees, c.terms);
+    const what = left.profit < 0 ? `убыток ${rub(-left.profit)}` : `останется ${rub(left.profit)}`;
+    return a('check', meet >= c.min ? 2 : 1, 'Проверить конкурента', `По отчёту Маркета ${R.where} продаёт за ${rub(R.price)}, при такой цене ${what}.${fake} Снижать по непроверенной цене не советую: пусть ассистент найдёт продавцов настоящего товара.`);
+  }
   if (price > R.price) {
     if (meet >= c.min) {
       const to = green && green >= c.min && green < meet ? green : meet;
@@ -479,6 +535,14 @@ export function aiSummary(rows, { settings, limits, status, now }) {
       'цель_процент': c.terms.pct,
       'цель_от': c.terms.mode === 'cost' ? 'себестоимости' : 'цены продажи',
       'модель_работы_для_минимума': c.model,
+      'буст_ставка_в_кабинете_процент': p.fact?.bidSetPct ?? null,
+      'буст_факт_с_продаж_через_буст_процент': p.fact?.boostPct ?? null,
+      'буст_доля_выручки_через_буст_процент': p.fact?.boostSharePct ?? null,
+      'буст_в_среднем_на_любую_продажу_процент': p.fact?.boostAllPct ?? null,
+      'проверенная_цена_конкурента': p.verified ? p.verified.price : null,
+      'проверенный_продавец': p.verified?.seller || null,
+      'проверено': p.verified?.checked || null,
+      'проверенная_ссылка': p.verified?.link || null,
       'лучшая_цена_на_маркете': p.comp?.market ?? null,
       'магазин_с_лучшей_ценой': p.comp?.marketIsUs ? 'это наш магазин' : p.comp?.marketShop ?? null,
       'лучшая_цена_вне_маркета': p.comp?.outside ?? null,
