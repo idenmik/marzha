@@ -92,13 +92,21 @@ test('советы', () => {
   assert.equal(run(product({ price: 2000 }), s).a.action, 'raise');
   assert.equal(run(product({ price: 2000 }), s).a.price, 2347);
   assert.match(run(product({ price: 1200 }), s).a.title, /убыток/);
+  // по непроверенной цене из отчёта Маркета не снижаем: там бывают подделки
   let r = run(product({ comp: { market: 2600, marketShop: 'X' } }), s).a;
+  assert.deepEqual([r.action, r.price, r.level], ['check', null, 2]);
+  assert.match(run(product({ comp: { market: 1500, marketShop: 'X' } }), s).a.text, /подделка/);
+  // по проверенной – как раньше
+  const v = (price, o = {}) => product({ comp: { market: 1500, marketShop: 'Паль' }, verified: { price, seller: 'Y', checked: '2026-12-14', sellers: [] }, ...o });
+  r = run(v(2600), s).a;
   assert.deepEqual([r.action, r.price], ['lower', 2600]);
-  r = run(product({ comp: { market: 2600 }, green: 2500 }), s).a;
+  assert.match(r.text, /[Пп]роверенный продавец «Y»/);
+  r = run(v(2600, { green: 2500 }), s).a;
   assert.deepEqual([r.action, r.price], ['lower', 2500]);
-  r = run(product({ comp: { market: 2600 }, green: 2100 }), s).a;
+  r = run(v(2600, { green: 2100 }), s).a;
   assert.equal(r.price, 2600, 'порог Маркета ниже минимума — не опускаемся к нему');
-  assert.equal(run(product({ comp: { market: 2000 } }), s).a.action, 'wait');
+  assert.equal(run(v(2000), s).a.action, 'wait');
+  assert.equal(run(v(null), s).a.action, 'ok', 'настоящих продавцов, кроме нас, нет – дешёвая паль не считается');
   r = run(product({ price: 2500, comp: { market: 3000 } }), s).a;
   assert.deepEqual([r.action, r.price], ['raise', 3000]);
   assert.equal(run(product({ comp: { market: 2000, marketIsUs: true } }), s).a.action, 'ok');
@@ -186,4 +194,79 @@ test('партия в пути не меняет себестоимость, п�
   const at = (today, batches) => C.costOf('A', { batches, today }).value;
   const l = [b('2026-10-01', 300), b('2026-11-01', 500, '2026-12-20')];
   assert.equal(at('2026-12-08', l), 300); assert.equal(at('2026-12-20', l), 500); assert.equal(at('2026-12-08', [l[1]]), 500, 'других партий нет');
+});
+
+test('потолок ставки буста: числа, посчитанные вручную', () => {
+  // себестоимость 1000, услуги 20% + 150 ₽, УСН 6%, цель 25% от цены: запас без буста = 0,49·P − 1150
+  assert.equal(C.maxBoost(2805, 1000, fees, t()), 8); // 224,45 / 2805 = 8,0018%
+  assert.equal(C.maxBoost(3000, 1000, fees, t()), 10.66); // 320 / 3000 = 10,667%
+  assert.equal(C.maxBoost(2347, 1000, fees, t()), 0, 'на минимуме без буста места нет');
+  assert.equal(C.maxBoost(2000, 1000, fees, t()), 0, 'ниже минимума – тоже 0, а не минус');
+  assert.equal(C.maxBoost(3000, 1000, fees, t({ boost: { value: 50 } })), 10.66, 'текущая ставка на потолок не влияет');
+  assert.equal(C.maxBoost(3000, null, fees, t()), null);
+  // с потолком цель держится, на сотую больше – уже нет
+  const share = (b) => C.breakdown(3000, 1000, fees, t({ boost: { value: b } })).pctPrice;
+  assert.ok(share(10.66) >= 25 && share(10.67) < 25);
+});
+
+test('лесенка «ставка буста → минимум для акций»', () => {
+  const r = run(product(), settings());
+  // P ≥ 1150 / (0,49 − ставка)
+  assert.deepEqual(C.floorsByBoost(product(), r.c), { 0: 2347, 2: 2447, 4: 2556, 6: 2675, 8: 2805, 10: 2949, 12: 3109, 15: 3383, 20: 3966 });
+  for (const [b, p] of Object.entries(C.floorsByBoost(product(), r.c))) {
+    assert.ok(C.maxBoost(p, 1000, fees, r.c.terms) >= +b, `на ${p} ставка ${b} помещается`);
+    assert.ok(C.maxBoost(p - 1, 1000, fees, r.c.terms) < +b || +b === 0, `на ${p - 1} ставка ${b} уже не помещается`);
+  }
+  assert.equal(C.boostRoom(product(), r.c, 3000), 10.66);
+  // две модели работы: берём самую дорогую
+  const two = product({ fees: { FBS: fees, FBY: [{ type: 'FEE', kind: 'pct', value: 25 }, { type: 'SORTING', kind: 'rub', value: 150 }] } });
+  const r2 = run(two, settings());
+  assert.equal(C.boostRoom(two, r2.c, 3000), 5.66); // FBY: 0,44·3000 − 1150 = 170 → 5,67% вниз до 5,66
+  assert.equal(C.floorsByBoost(two, r2.c)['0'], 2614); // 1150 / 0,44 = 2613,6
+  assert.equal(C.floorsByBoost(product({ fees: {} }), run(product({ fees: {} }), settings()).c), null);
+});
+
+test('«что если»: свой себес, цена и ставка, настройки не меняются', () => {
+  const s = settings();
+  const w = C.whatIf(product(), { settings: s, batches: [] }, { cost: 1200, price: 3100, boost: 5 });
+  assert.equal(w.c.cost.value, 1200);
+  assert.equal(w.c.min, 3069); // (1200 + 150) / (0,49 − 0,05) = 3068,2
+  assert.equal(w.room, 5.45); // (0,49·3100 − 1350) / 3100 = 5,45%
+  assert.equal(w.floors['0'], 2756); // 1350 / 0,49 = 2755,1
+  assert.equal(w.c.now.price, 3100);
+  const same = C.whatIf(product(), { settings: s, batches: [] });
+  assert.equal(same.c.min, run(product(), s).c.min, 'без вводных – обычный расчёт');
+  assert.equal(s.sku.A.cost, 1000, 'настройки не тронуты');
+});
+
+test('сводка для ассистента: новые поля сходятся с расчётом', () => {
+  const p = product({ promos: [{ id: 'x', name: 'Скидки', to: '2026-12-30', in: false, max: 2500, price: null }], minPromo: 2000 });
+  const s = settings({ boost: { mode: 'manual', pct: 4 } });
+  const rows = C.computeAll([p], { settings: s, batches: [] });
+  const r = C.aiSummary(rows, { settings: s, limits: C.DEFAULT_LIMITS, status: {}, now: 'x' })['товары'][0];
+  assert.equal(r['минимальная_цена'], 2556); // 1150 / 0,45
+  assert.equal(r['минимальная_цена_при_ставке_буста']['4'], r['минимальная_цена'], 'ступень с текущей ставкой = минимум');
+  assert.equal(r['макс_ставка_буста_при_цене_сейчас'], 10.66);
+  assert.equal(r['минимум_для_акций_в_кабинете'], 2000);
+  assert.equal(r['акции'][0]['вывод'], 'Не входить: нужна цена до 2 500 ₽, а минимум 2 556 ₽');
+  assert.deepEqual([r['цель_процент'], r['цель_от'], r['модель_работы_для_минимума'], r['невыкупы_руб_на_штуку'], r['упаковка_руб_на_штуку']], [25, 'цены продажи', 'FBS', 0, 0]);
+});
+
+test('проверенные цены конкурентов: проверка файла и свежесть', () => {
+  const item = (o = {}) => ({ sku: 'A', checked: '2026-12-10', price: 5000, seller: 'Y', link: 'https://market.yandex.ru/x', sellers: [{ name: 'Y', price: 5000, years: 4, verdict: 'оригинал', why: 'официальный дистрибьютор' }, { name: 'Z', price: 1900, verdict: 'подделка', why: 'в 3 раза дешевле, из-за рубежа' }], ...o });
+  assert.deepEqual(C.parseResearch({ items: [item()] }).errors, []);
+  const bad = (o) => C.parseResearch({ items: [item(o)] }).errors.join();
+  assert.match(bad({ checked: '10.12.2026' }), /ГГГГ-ММ-ДД/);
+  assert.match(bad({ price: 4000 }), /одного из продавцов с вердиктом «оригинал»/);
+  assert.match(bad({ link: 'javascript:alert(1)' }), /ссылка/);
+  assert.match(bad({ sellers: [] }), /sellers/);
+  assert.deepEqual(C.parseResearch({ items: [item({ price: null, link: null, sellers: [{ name: 'Z', price: 1900, verdict: 'подделка' }] })] }).errors, [], 'настоящих не нашёл – тоже результат');
+  assert.match(C.parseResearch({}).errors.join(), /items/);
+  const ps = [{ sku: 'A' }, { sku: 'B', verified: { price: 1 } }];
+  const files = [{ file: '20261201-1000.json', data: { items: [item({ checked: '2026-12-01', price: 4800, sellers: [{ name: 'Y', price: 4800, verdict: 'оригинал' }] })] } }, { file: '20261210-1000.json', data: { items: [item()] } }];
+  assert.equal(C.attachVerified(ps, files, '2026-12-14'), 1);
+  assert.equal(ps[0].verified.price, 5000, 'берём самую свежую проверку');
+  assert.equal(ps[1].verified, undefined, 'устаревшее снимается');
+  C.attachVerified(ps, files, '2026-12-30');
+  assert.equal(ps[0].verified, undefined, 'старше двух недель не берём');
 });

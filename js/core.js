@@ -2,7 +2,7 @@
 // Один и тот же файл используют интерфейс, сборщик (tools/core.mjs) и исполнитель (core.mjs).
 // Правится только здесь, копии делает tools/sync.mjs.
 
-export const CORE_VERSION = 1;
+export const CORE_VERSION = 2;
 
 export const DEFAULT_SETTINGS = {
   v: 1,
@@ -234,24 +234,28 @@ export function minPrice(cost, fees, t) {
 }
 
 const without = (t, ...keys) => ({ ...t, ...Object.fromEntries(keys.map((k) => [k, { value: 0, src: 'off' }])) });
+const modelsOf = (product) => Object.entries(product.fees || {}).filter(([, f]) => f?.length);
+
+// Минимум по самой дорогой модели работы. p: null — цель недостижима хотя бы в одной модели.
+function worstMin(models, cost, t) {
+  let best = { p: 0, m: null };
+  for (const [m, f] of models) {
+    const p = minPrice(cost, f, t);
+    if (p == null) return { p: null, m };
+    if (p > best.p) best = { p, m };
+  }
+  return best;
+}
 
 // Полный расчёт товара. Если товар продаётся по нескольким моделям, минимум берём по самой дорогой.
 export function calc(product, ctx) {
   const t = termsOf(product, ctx.settings);
   const cost = costOf(product.sku, { ...ctx, product });
-  const models = Object.entries(product.fees || {}).filter(([, f]) => f?.length);
+  const models = modelsOf(product);
   const out = { sku: product.sku, terms: t, cost, min: null, minNoPromo: null, minBoost: null, zero: null, model: null, fees: null, now: null };
   if (!cost) return { ...out, why: 'cost' };
   if (!models.length) return { ...out, why: 'fees' };
-  const worst = (tt) => {
-    let best = { p: 0, m: null };
-    for (const [m, f] of models) {
-      const p = minPrice(cost.value, f, tt);
-      if (p == null) return { p: null, m };
-      if (p > best.p) best = { p, m };
-    }
-    return best;
-  };
+  const worst = (tt) => worstMin(models, cost.value, tt);
   const full = worst(t);
   out.min = full.p;
   out.model = full.m;
@@ -265,18 +269,109 @@ export function calc(product, ctx) {
   return out;
 }
 
+// ---------- буст и акции под цель ----------
+// Ставка буста продаж – процент от цены продажи, Маркет берёт его с доставленного заказа.
+// Аукцион второй цены: списывают не больше ставки, поэтому считать по полной ставке – с запасом.
+
+// Самая большая ставка буста (%, вниз до сотых), при которой на цене price цель ещё выполняется.
+// Буст показов, невыкупы, упаковка и налог остаются как в условиях t. 0 – места под буст нет. null – не посчитать.
+export function maxBoost(price, cost, fees, t) {
+  if (!pos(price) || !pos(cost)) return null;
+  const g = gap(price, cost, fees, { ...t, boost: { value: 0, src: 'off' } });
+  return Math.max(0, Math.floor((g / price) * 10000 + 1e-6) / 100);
+}
+
+// То же для товара: по самой дорогой модели работы
+export function boostRoom(product, c, price) {
+  if (!c?.cost || !pos(price)) return null;
+  let room = null;
+  for (const [, f] of modelsOf(product)) { const b = maxBoost(price, c.cost.value, f, c.terms); if (room == null || b < room) room = b; }
+  return room;
+}
+
+// Лесенка: при какой ставке буста какая самая низкая цена ещё держит цель.
+// Это и есть «минимум для акций»: ниже него Маркет не должен опускать цену товара в акции.
+export const BOOST_STEPS = [0, 2, 4, 6, 8, 10, 12, 15, 20];
+export function floorsByBoost(product, c, steps = BOOST_STEPS) {
+  if (!c?.cost) return null;
+  const models = modelsOf(product);
+  if (!models.length) return null;
+  return Object.fromEntries(steps.map((b) => [String(b), worstMin(models, c.cost.value, { ...c.terms, boost: { value: b, src: 'own' } }).p]));
+}
+
+// «Что если»: свой себес, цена или ставка буста для одного товара. Ничего не сохраняет.
+export function whatIf(product, ctx, { cost, price, boost } = {}) {
+  const s = { ...DEFAULT_SETTINGS, ...ctx.settings };
+  const own = { ...(s.sku?.[product.sku] || {}) };
+  if (pos(cost)) own.cost = cost;
+  if (isNum(boost) && boost >= 0) own.boostPct = boost;
+  const settings = { ...s, sku: { ...s.sku, [product.sku]: own } };
+  const p = pos(price) ? { ...product, price } : product;
+  const c = calc(p, { ...ctx, settings });
+  return { p, c, room: boostRoom(p, c, p.price), floors: floorsByBoost(p, c) };
+}
+
 // ---------- совет по цене ----------
 // Возвращает { action, price, title, text, level }. level: 3 — срочно, 2 — стоит сделать, 1 — к сведению, 0 — всё хорошо.
 export const rub = (x) => `${Math.round(x).toLocaleString('ru-RU').replace(/\s/g, '\u00a0')}\u00a0₽`;
 const pc = (x) => `${(Math.round(x * 10) / 10).toLocaleString('ru-RU')}%`;
 
+// Конкурент. Сначала проверенный ассистентом продавец настоящего товара (product.verified, см. attachVerified),
+// потом лучшая цена из отчёта Маркета. Ей не верим вслепую: часто это подделка в разы дешевле.
 export function rival(product) {
+  const v = product.verified;
+  if (v) return pos(v.price) ? { price: v.price, where: v.seller ? `проверенный продавец «${v.seller}»` : 'проверенный продавец', verified: true, link: v.link || null } : null;
   const c = product.comp || {};
   const list = [];
   if (pos(c.market) && !c.marketIsUs) list.push({ price: c.market, where: c.marketShop ? `магазин «${c.marketShop}» на Маркете` : 'другой магазин на Маркете' });
   if (!list.length && pos(c.outside)) list.push({ price: c.outside, where: c.outsideName ? `площадка «${c.outsideName}»` : 'другая площадка' });
   if (!list.length && pos(c.lowest) && !c.marketIsUs) list.push({ price: c.lowest, where: 'лучшая цена на рынке' });
-  return list[0] || null;
+  return list[0] ? { ...list[0], verified: false, link: null } : null;
+}
+
+// ---------- проверенные цены конкурентов ----------
+// Ассистент сам ищет продавцов настоящего товара и присылает файл research/<id>.json:
+// { id, created, by, items: [{ sku, checked: 'ГГГГ-ММ-ДД', price, seller, link, note, sellers: [{ name, price, years, verdict, why, link }] }] }
+// price – самая низкая цена настоящего товара у надёжного продавца. null – настоящих продавцов, кроме нас, не нашёл.
+export const VERIFIED_DAYS = 14;
+export const VERDICTS = ['оригинал', 'подделка', 'не ясно'];
+const day = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x) && !Number.isNaN(Date.parse(x));
+const url = (x) => typeof x === 'string' && /^https:\/\/[^\s"'<>]+$/.test(x);
+const text = (x, n) => String(x ?? '').trim().slice(0, n);
+export function parseResearch(x) {
+  const e = [], items = [], seen = new Set();
+  if (!x || typeof x !== 'object' || !Array.isArray(x.items) || !x.items.length) return { errors: ['В файле нет списка items'], items };
+  for (const it of x.items.slice(0, 100)) {
+    const sku = text(it?.sku, 80);
+    if (!sku) { e.push('Есть строка без sku'); continue; }
+    if (seen.has(sku)) { e.push(`Товар ${sku} повторяется`); continue; }
+    seen.add(sku);
+    const price = it.price == null ? null : num(it.price);
+    if (it.price != null && !pos(price)) { e.push(`${sku}: price – число больше нуля или null`); continue; }
+    if (!day(it.checked)) { e.push(`${sku}: checked – дата проверки ГГГГ-ММ-ДД`); continue; }
+    if (price != null && !url(it.link)) { e.push(`${sku}: нужна ссылка link на предложение проверенного продавца`); continue; }
+    const sellers = (Array.isArray(it.sellers) ? it.sellers : []).slice(0, 30).map((y) => ({ name: text(y?.name, 80), price: num(y?.price), years: num(y?.years), verdict: VERDICTS.includes(y?.verdict) ? y.verdict : 'не ясно', why: text(y?.why, 300), link: url(y?.link) ? y.link : null }));
+    if (!sellers.length) { e.push(`${sku}: в sellers нет ни одного проверенного продавца`); continue; }
+    if (price != null && !sellers.some((y) => y.verdict === 'оригинал' && y.price != null && Math.abs(y.price - price) < 1)) { e.push(`${sku}: price должна быть ценой одного из продавцов с вердиктом «оригинал»`); continue; }
+    items.push({ sku, checked: it.checked, price: price == null ? null : Math.round(price), seller: text(it.seller, 80), link: url(it.link) ? it.link : null, note: text(it.note, 500), sellers });
+  }
+  return { errors: e, items };
+}
+
+// Свежие проверенные цены → product.verified. files: [{ file, data }]. Берём самую позднюю проверку каждого товара.
+export function attachVerified(products, files, today, days = VERIFIED_DAYS) {
+  const best = new Map();
+  for (const f of [...(files || [])].sort((a, b) => (a.file < b.file ? -1 : 1))) {
+    if (!f?.data) continue;
+    for (const it of parseResearch(f.data).items) {
+      const age = (Date.parse(today) - Date.parse(it.checked)) / 864e5;
+      if (age < 0 || age > days) continue;
+      const was = best.get(it.sku);
+      if (!was || it.checked >= was.checked) best.set(it.sku, { ...it, file: f.file });
+    }
+  }
+  for (const p of products) { const v = best.get(p.sku); if (v) p.verified = v; else delete p.verified; }
+  return best.size;
 }
 
 export function advise(product, c, ctx) {
@@ -303,6 +398,13 @@ export function advise(product, c, ctx) {
     return a('ok', 0, 'Цена в порядке', 'Цен конкурентов по товару нет, минимум соблюдён.');
   }
   const meet = R.price - (s.undercutRub || 0);
+  const fake = !R.verified && (R.price < price * 0.7 || R.price < c.cost.value) ? ' Цена подозрительно низкая: возможно, это подделка.' : '';
+  if (price > R.price && !R.verified) {
+    // по непроверенной цене не снижаем: сначала ассистент ищет продавцов настоящего товара
+    const left = breakdown(R.price, c.cost.value, c.fees, c.terms);
+    const what = left.profit < 0 ? `убыток ${rub(-left.profit)}` : `останется ${rub(left.profit)}`;
+    return a('check', meet >= c.min ? 2 : 1, 'Проверить конкурента', `По отчёту Маркета ${R.where} продаёт за ${rub(R.price)}, при такой цене ${what}.${fake} Снижать по непроверенной цене не советую: пусть ассистент найдёт продавцов настоящего товара.`);
+  }
   if (price > R.price) {
     if (meet >= c.min) {
       const to = green && green >= c.min && green < meet ? green : meet;
@@ -404,6 +506,7 @@ export function computeAll(products, ctx) {
 export function aiSummary(rows, { settings, limits, status, now }) {
   const s = { ...DEFAULT_SETTINGS, ...settings };
   return {
+    'версия_формул': CORE_VERSION,
     'обновлено': now,
     'данные_маркета_от': status?.updated || null,
     'настройки': {
@@ -427,11 +530,29 @@ export function aiSummary(rows, { settings, limits, status, now }) {
       'прибыль_процент_от_цены': c.now ? r2(c.now.pctPrice) : null,
       'буст_продаж_процент': r2(c.terms.boost.value),
       'буст_показов_руб_на_штуку': r2(c.terms.shows.value),
+      'невыкупы_руб_на_штуку': r2(c.terms.loss.value),
+      'упаковка_руб_на_штуку': r2(c.terms.extra),
+      'цель_процент': c.terms.pct,
+      'цель_от': c.terms.mode === 'cost' ? 'себестоимости' : 'цены продажи',
+      'модель_работы_для_минимума': c.model,
+      'буст_ставка_в_кабинете_процент': p.fact?.bidSetPct ?? null,
+      'буст_факт_с_продаж_через_буст_процент': p.fact?.boostPct ?? null,
+      'буст_доля_выручки_через_буст_процент': p.fact?.boostSharePct ?? null,
+      'буст_в_среднем_на_любую_продажу_процент': p.fact?.boostAllPct ?? null,
+      'проверенная_цена_конкурента': p.verified ? p.verified.price : null,
+      'проверенный_продавец': p.verified?.seller || null,
+      'проверено': p.verified?.checked || null,
+      'проверенная_ссылка': p.verified?.link || null,
       'лучшая_цена_на_маркете': p.comp?.market ?? null,
       'магазин_с_лучшей_ценой': p.comp?.marketIsUs ? 'это наш магазин' : p.comp?.marketShop ?? null,
       'лучшая_цена_вне_маркета': p.comp?.outside ?? null,
       'площадка_вне_маркета': p.comp?.outsideName ?? null,
       'порог_выгодной_цены': p.green ?? null,
+      'макс_ставка_буста_при_цене_сейчас': boostRoom(p, c, p.price),
+      'совет_макс_ставка_буста': pos(a.price) ? boostRoom(p, c, a.price) : null,
+      'минимальная_цена_при_ставке_буста': floorsByBoost(p, c),
+      'минимум_для_акций_в_кабинете': p.minPromo ?? null,
+      'акции': (p.promos || []).map((x) => ({ 'название': x.name ?? null, 'до': x.to ?? null, 'участвуем': !!x.in, 'порог_цены': x.max ?? null, 'наша_цена_в_акции': x.price ?? null, 'вывод': promoVerdict(x, p, c).text })),
       'остаток': p.stock ?? null,
       'продажи_30_дней': p.s30?.ordered ?? null,
       'показы_30_дней': p.s30?.shows ?? null,

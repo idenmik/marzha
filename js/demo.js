@@ -1,5 +1,5 @@
 // Выдуманный магазин, чтобы всё потрогать без ключа и токена. Полгода истории, живёт в памяти вкладки: перезагрузили страницу – начали заново.
-import { DEFAULT_LIMITS, DEFAULT_SETTINGS, checkChange } from './core.js';
+import { DEFAULT_LIMITS, DEFAULT_SETTINGS, attachVerified, checkChange } from './core.js';
 import { newId } from './store.js';
 import { addDays, today } from './ui.js';
 
@@ -161,6 +161,17 @@ function build() {
   const ru = (d) => d.split('-').reverse().slice(0, 2).join('.'), weeks = [8, 7, 6, 5, 4, 3, 2, 1].map((w) => { const a = addDays(T, -7 * w), b = addDays(a, 6); return report(`${ru(a)} – ${ru(b)}`, a, b); });
   const months = [...new Set(days.map((d) => d.slice(0, 7)))].slice(1).map((m) => report(new Date(`${m}-15`).toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' }).replace(' г.', ''), `${m}-01`, `${m}-31`));
   const rank = Object.fromEntries(cats.slice(0, 5).map((c, i) => [1000 + i, { name: c, updated: T, rows: [{ day: addDays(T, -1), position: [41, 118, 73, 205, 64][i], sellersCount: [630, 1480, 2120, 1790, 910][i], share: [0.7, 0.3, 0.4, 0.1, 0.5][i], gmv: 5400, nearestCompetitorGmv: 5900 }] }]));
+
+  // ассистент проверил конкурентов у двух товаров: у второго «лучшая цена» Маркета оказалась подделкой
+  const two = products.filter((p) => p.comp?.market && !p.comp.marketIsUs).slice(0, 2);
+  if (two.length === 2) {
+    const [a, b] = two, link = (n) => `https://market.yandex.ru/search?text=${encodeURIComponent(n)}`;
+    b.comp = { ...b.comp, market: r10(b.price * 0.42), marketShop: 'ДешевлеВсех', lowest: r10(b.price * 0.42) };
+    attachVerified(products, [{ file: 'demo.json', data: { items: [
+      { sku: a.sku, checked: addDays(T, -2), price: a.comp.market, seller: a.comp.marketShop, link: link(a.name), note: 'Посмотрел 3 предложения на карточке и поиск по названию.', sellers: [{ name: a.comp.marketShop, price: a.comp.market, years: 5, verdict: 'оригинал', why: '5 лет на Маркете, цена как у остальных', link: link(a.name) }, { name: 'Свет и Дом', price: r10(a.comp.market * 1.06), years: 3, verdict: 'оригинал', why: '3 года на Маркете, много отзывов' }] },
+      { sku: b.sku, checked: addDays(T, -1), price: r10(b.price * 0.97), seller: 'Уютный дом', link: link(b.name), note: 'Самое дешёвое предложение – подделка.', sellers: [{ name: 'Уютный дом', price: r10(b.price * 0.97), years: 4, verdict: 'оригинал', why: '4 года на Маркете', link: link(b.name) }, { name: 'ДешевлеВсех', price: r10(b.price * 0.42), years: 0.3, verdict: 'подделка', why: 'в 2,4 раза дешевле, из-за рубежа, магазину 4 месяца' }] },
+    ] } }], T);
+  }
 
   const now = ago(0, 1), part = (title, note, d = 0) => ({ title, ok: ago(d, 1), note: note || null });
   const sku = (n) => products[n].sku, at = (f) => LIST.findIndex((x) => x[9][f]);
