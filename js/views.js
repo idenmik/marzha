@@ -1,5 +1,5 @@
 // Экраны. Функции только строят разметку из состояния S, ничего не меняют.
-import { batchCost, batchErrors, breakdown, checkChange, minPrice, parseProposal, promoVerdict, rival, step, DEFAULT_SETTINGS } from './core.js';
+import { batchCost, batchErrors, breakdown, checkChange, minPrice, parseProposal, promoVerdict, rival, step, DEFAULT_SETTINGS, EDIT_NAMES } from './core.js';
 import { chart } from './charts.js';
 import { liveBox, payback, productStats, width } from './aviews.js';
 import { catOf } from './analytics.js';
@@ -101,7 +101,7 @@ export function advBtn(S, { p, a }) {
 function verifiedBox(p) {
   const v = p.verified;
   if (!v) return p.comp?.market && !p.comp.marketIsUs ? '<p class="note">Цену конкурента из отчёта Маркета ассистент ещё не проверял. Там бывают подделки, поэтому снижать по ней Маржа не советует.</p>' : '';
-  const row = (y) => `<li><span class="dot ${y.verdict === 'оригинал' ? 'good' : y.verdict === 'подделка' ? 'bad' : ''}"></span><span><strong>${esc(y.name || 'продавец')}</strong>${y.price ? ` – ${rub(y.price)}` : ''}${y.years != null ? `, на Маркете ${esc(String(y.years).replace('.', ','))} г.` : ''}, ${esc(y.verdict)}${y.why ? `<br><span class="quiet">${esc(y.why)}</span>` : ''}${y.link ? ` <a href="${esc(y.link)}" target="_blank" rel="noopener noreferrer">открыть</a>` : ''}</span></li>`;
+  const row = (y) => `<li><span class="dot ${y.verdict === 'оригинал' ? 'good' : y.verdict === 'подделка' ? 'bad' : ''}"></span><span><strong>${esc(y.name || 'продавец')}</strong>${y.price ? ` – ${rub(y.price)}` : ''}${y.years != null ? `, на Маркете ${esc(String(y.years).replace('.', ','))} г.` : ''}${y.stock != null ? `, в наличии ${n0(y.stock)} шт.` : ''}, ${esc(y.verdict)}${y.why ? `<br><span class="quiet">${esc(y.why)}</span>` : ''}${y.link ? ` <a href="${esc(y.link)}" target="_blank" rel="noopener noreferrer">открыть</a>` : ''}</span></li>`;
   return `<section><h2>Конкуренты, проверенные ассистентом</h2><p>${v.price ? `Самая низкая цена настоящего товара – <strong>${rub(v.price)}</strong>${v.seller ? ` у «${esc(v.seller)}»` : ''}.` : 'Других продавцов настоящего товара ассистент не нашёл.'} Проверено ${date(v.checked)}.${v.note ? ` ${esc(v.note)}` : ''}</p><ul class="plain">${v.sellers.map(row).join('')}</ul></section>`;
 }
 
@@ -192,7 +192,7 @@ export function ownForm(S, { p, c }) {
     ${field('Цель по прибыли, %', 'targetPct', o.targetPct, `общая ${pct(S.db.settings.target.pct)}`)}
     ${field('Ставка буста продаж, %', 'boostPct', o.boostPct, `сейчас ${pct(t.boost.value)}, ${SRC[t.boost.src]}`)}
     ${field('Буст показов, ₽ на штуку', 'showsRub', o.showsRub, `сейчас ${rub(t.shows.value)}, ${SRC[t.shows.src]}`)}
-    ${field('Упаковка и доставка до склада, ₽', 'extraRub', o.extraRub, `общая ${rub(S.db.settings.extraRub)}`)}
+    ${field('Упаковка, подарок и доставка до склада, ₽ на штуку', 'extraRub', o.extraRub, `общая ${rub(S.db.settings.extraRub)}`)}
     <label class="sw"><input type="checkbox" name="hold" ${o.hold ? 'checked' : ''}><span>Не давать советов по этому товару</span></label>
     <div class="acts"><button class="btn">Сохранить</button><span class="quiet">Пустое поле – берём общее значение.</span></div></form>`;
 }
@@ -260,7 +260,32 @@ export function requests(S) {
   ${S.db.limits.stop ? '<p class="note bad">Включён стоп-кран: цены не меняются, даже если подтвердить. Снять его можно в настройках.</p>' : ''}
   ${S.db.state && !S.db.state.ok ? `<p class="note bad">Последняя смена цен сорвалась: ${esc(S.db.state.error)}. ${when(S.db.state.at)}</p>` : ''}
   ${open.length ? open.map((x) => proposal(S, x)).join('') : empty('Новых заявок нет', 'Когда ассистент что-то предложит, заявка появится здесь.')}
+  ${editsBox(S)}
   <section><h2>Журнал</h2>${S.db.journal.length ? `<ol class="log">${[...S.db.journal].sort((a, b) => (a.at < b.at ? 1 : -1)).slice(0, 40).map((e) => entry(S, e)).join('')}</ol>` : '<p class="quiet">Цены ещё не меняли.</p>'}</section>`;
+}
+
+// ---------- правки данных от ассистента ----------
+const val = (f, v) => (v == null ? `<em>${f === 'cost' ? 'по закупкам' : 'общее'}</em>` : f === 'hold' ? (v ? 'да' : 'нет') : f === 'cost' || f === 'showsRub' || f === 'extraRub' ? rub2(v) : pct(v));
+function editChange(S, c) {
+  const name = (sku) => `<a href="#/p/${encodeURIComponent(sku)}">${esc(S.by.get(sku)?.p.name || sku)}</a>`;
+  if (c.type === 'sku') return `<li><span>${name(c.sku)}: ${esc(EDIT_NAMES[c.field] || c.field)}<span class="move">${val(c.field, c.before)} ${icon('to')} ${val(c.field, c.after)}</span></span><small>${esc(c.why)}</small></li>`;
+  const b = c.after || c.before, what = !c.before ? 'новая закупка' : !c.after ? 'закупка удалена' : 'закупка изменена';
+  return `<li><span><a href="#/batches">${esc(b.name || c.id)}</a>: ${what}, ${b.items.length} ${plural(b.items.length, 'товар', 'товара', 'товаров')}</span><small>${esc(c.why)}</small></li>`;
+}
+function editsBox(S) {
+  const log = [...(S.db.editLog || [])].sort((a, b) => ((a.at || '') < (b.at || '') ? 1 : -1)).slice(0, 20);
+  if (!log.length) return '';
+  const unseen = log.filter((e) => !e.seen).length;
+  return `<section><h2>Правки ассистента</h2><p class="quiet">Ассистент сам меняет себестоимость, закупки и свои значения товара. Маржа применяет правку, когда вы её открываете, и записывает, что было. Не согласны – верните.</p>
+  ${unseen ? `<p><button class="btn ghost small" data-act="edits-seen">Всё просмотрел</button></p>` : ''}
+  <ol class="log edits">${log.map((e) => {
+    const big = (e.impact || []).filter((x) => x.big), mins = (e.impact || []).filter((x) => x.sku && x.minBefore && x.minAfter && Math.round(x.minBefore) !== Math.round(x.minAfter));
+    return `<li class="${e.state === 'reverted' ? 'off' : ''}"><div class="when">${when(e.at || e.created)}<small>${esc(e.by || 'Ассистент')}${e.state === 'reverted' ? ', отменена' : ''}${e.seen ? '' : ', новая'}</small></div>
+    <div>${e.comment ? `<p>${esc(e.comment)}</p>` : ''}${big.length ? `<p class="note bad">Крупное изменение: ${esc(big.map((x) => `${x.sku ? `${S.by.get(x.sku)?.p.name || x.sku} – ` : ''}${x.why}`).join('; '))}. Проверьте.</p>` : ''}
+    <ul>${e.changes.map((c) => editChange(S, c)).join('')}</ul>
+    ${mins.length ? `<p class="quiet">Минимальная цена: ${mins.map((x) => `${esc(S.by.get(x.sku)?.p.name || x.sku)} ${rub(x.minBefore)} ${icon('to')} ${rub(x.minAfter)}`).join('; ')}.</p>` : ''}
+    ${e.state === 'applied' ? `<button class="btn ghost small" data-act="edit-undo" data-id="${esc(e.id)}">Вернуть как было</button>` : ''}</div></li>`;
+  }).join('')}</ol></section>`;
 }
 
 function proposal(S, { file, data }) {

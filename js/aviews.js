@@ -45,7 +45,9 @@ export function kpis(S, ids, t, was) {
 const pair = (S, keep) => [A.total(S.an, S.range, keep), A.canCompare(S.an, S.range) ? A.total(S.an, S.range.prev, keep) : null];
 const notes = (S, t) => {
   const out = [];
-  if (t.later > 0.5) out.push(`В прибыль и выручку входят ${n0(Math.round(t.later))} шт., которые ещё едут: ${rub(t.laterRev)} выручки и ${rub(t.laterProfit)} прибыли. Оценка по обычной доле выкупа`);
+  if (t.later > 0.5) out.push(`Прибыль и выручка – по доставленным. Ещё едут ${n0(Math.round(t.later))} шт.: если выкупят как обычно, это ${rub(t.laterRev)} выручки и ${rub(t.laterProfit)} прибыли, в итоги они не входят`);
+  const dbs = S.an.firstDone ? A.byModel(S.an, S.range).find((x) => x.m === 'DBS') : null;
+  if (dbs?.got && !dbs.ship) out.push('Доставка DBS (СДЭК) за этот период не учтена: акта нет. Прибыль по DBS завышена');
   if (t.blind) out.push(`Товары без себестоимости в прибыль не входят, их выручка ${rub(t.rev - t.known)}`);
   if (t.guess) out.push('За самые старые дни списаний Маркета нет, там комиссии посчитаны по нынешним тарифам');
   return out.length ? `<p class="quiet foot-note">${out.join('. ')}.</p>` : '';
@@ -55,7 +57,7 @@ const notes = (S, t) => {
 const stepOf = (R) => { const n = A.daysBetween(R.from, R.to) + 1; return n > 200 ? 'month' : n > 62 ? 'week' : 'day'; };
 export function timeChart(S, name, id, { keep, height = 220, by = stepOf(S.range), range = S.range } = {}) {
   const m = A.metric(id), g = [...A.group(S.an, by, range, keep)], vals = g.map(([, t]) => m.get(t));
-  S.tips[name] = (i) => `<b>${keyName(by, g[i][0])}</b><span>${m.name}: ${fmt(m.f, vals[i])}</span>${id === 'profit' && g[i][1].laterProfit > 1 ? `<span>из них ещё едет: ${rub(g[i][1].laterProfit)}</span>` : ''}`;
+  S.tips[name] = (i) => `<b>${keyName(by, g[i][0])}</b><span>${m.name}: ${fmt(m.f, vals[i])}</span>${id === 'profit' && g[i][1].laterProfit > 1 ? `<span>ещё едет, не входит: ${rub(g[i][1].laterProfit)}</span>` : ''}`;
   const bar = m.f === 'rub' || m.f === 'n';
   if (!vals.some((v) => v)) return '<p class="quiet">За этот период данных нет.</p>';
   return `<div data-chart="${name}">${chart(g.map(([k]) => k), [{ name: m.name, cls: bar ? 'c-bar' : 'c-price', type: bar ? 'bar' : 'line', values: vals, soft: (i) => (id === 'profit' || id === 'rev') && g[i][1].laterRev > g[i][1].rev / 2 }], { width: width(), height, zero: bar, title: `${m.name} по ${{ day: 'дням', week: 'неделям', month: 'месяцам' }[by]}` })}</div>`;
@@ -69,7 +71,8 @@ const bars = (list, f, cls = '') => { const m = Math.max(...list.map((x) => Math
 // Что пора заказать, видно всегда, даже когда распроданные скрыты: иначе про них забудут
 function todos(S, open) {
   const order = (x) => x.id === 'none' || x.id === 'late';
-  return S.live ? [...A.todo(S.full).filter(order), ...A.todo(S.an, { open }).filter((x) => !order(x))].sort((a, b) => b.level - a.level || b.sum - a.sum) : A.todo(S.full, { open });
+  const fresh = (S.db.editLog || []).filter((e) => !e.seen && e.state === 'applied'), edits = { n: fresh.length, big: fresh.some((e) => (e.impact || []).some((x) => x.big)) };
+  return S.live ? [...A.todo(S.full).filter(order), ...A.todo(S.an, { open, edits }).filter((x) => !order(x))].sort((a, b) => b.level - a.level || b.sum - a.sum) : A.todo(S.full, { open, edits });
 }
 export function overview(S, open) {
   if (!S.full.rows.length) return `<header class="head"><h1>Обзор</h1></header><div class="empty-box"><h2>Данных пока нет</h2><p>Сборщик ещё не принёс каталог. Запустите сбор на GitHub: репа с данными, вкладка Actions, «Сбор данных Маркета», Run workflow.</p><a class="btn" href="#/settings">Проверить состояние</a></div>`;
@@ -97,7 +100,7 @@ export function analytics(S, tab, extra) {
 
 function money(S) {
   const [t, was] = pair(S);
-  const rows = [['Выручка', t.rev, 'in'], ['Закупка', -t.cogs], ['Услуги Маркета', -t.fee], ['Буст продаж', -t.boost, 'ad'], ['Буст показов', -t.ads, 'ad'], ['Невыкупы', -t.loss], ['Упаковка и путь до склада', -t.extra], ['Налог', -t.tax], ...(t.blind ? [['Товары без себестоимости', -t.blind]] : [])].filter((x) => Math.abs(x[1]) >= 0.5);
+  const rows = [['Выручка', t.rev, 'in'], ['Закупка', -t.cogs], ['Услуги Маркета', -t.fee], ['Буст продаж', -t.boost, 'ad'], ['Буст показов', -t.ads, 'ad'], ['Невыкупы', -t.loss], ['Доставка DBS (СДЭК)', -t.ship], ['Упаковка и путь до склада', -t.extra], ['Налог', -t.tax], ...(t.blind ? [['Товары без себестоимости', -t.blind]] : [])].filter((x) => Math.abs(x[1]) >= 0.5);
   let run = 0;
   const w = (v) => (t.rev > 0 ? (v / t.rev) * 100 : 0);
   const li = (n, v, l, r, cls) => `<li class="${cls}"><span>${n}</span><i><b data-l="${Math.max(0, l)}" data-w="${Math.max(0.4, Math.min(100, r - l))}"></b></i><span class="num">${rub(v)}</span><span class="num sh">${t.rev > 0 ? pct((v / t.rev) * 100) : ''}</span></li>`;
@@ -106,11 +109,20 @@ function money(S) {
   const by = stepOf(S.range);
   return `${kpis(S, ['profit', 'rev', 'margin', 'roi'], t, was)}${notes(S, t)}
   <section><h2>Куда ушла выручка</h2>${t.rev > 0 ? `<ul class="fall">${steps}${li(t.profit < 0 ? 'Убыток' : 'Прибыль', t.profit, 0, Math.max(0, w(t.profit)), `total ${t.profit < 0 ? 'bad' : 'good'}`)}</ul>` : '<p class="quiet">За этот период продаж нет.</p>'}</section>
+  ${models(S)}
   <section><h2>Прибыль по ${{ day: 'дням', week: 'неделям', month: 'месяцам' }[by]}</h2>${timeChart(S, 'mp', 'profit')}${soft(t)}</section>
   <section><h2>Маржа по неделям</h2>${timeChart(S, 'mm', 'margin', { by: 'week', height: 170, range: long(S) })}</section>
   ${was ? `<section><h2>Что изменило прибыль</h2>${movers(S)}</section>` : ''}
   <section><h2>Прибыль по брендам</h2>${split('brand')}</section>
   <section><h2>Прибыль по категориям</h2>${split('category')}</section>`;
+}
+
+// FBS, DBS и Экспресс: у каждой модели свои услуги Маркета, у DBS ещё доставка СДЭК
+function models(S) {
+  if (!S.an.firstDone) return '';
+  const l = A.byModel(S.an, S.range).filter((x) => x.got || x.loss);
+  if (l.length < 2 && !(l[0] && l[0].m === 'DBS')) return '';
+  return `<section><h2>По моделям работы</h2><div class="scroll"><table class="wide"><thead><tr><th>Модель</th><th class="num">Доставили</th><th class="num">Выручка</th><th class="num">Услуги Маркета</th><th class="num">Доставка СДЭК</th><th class="num">Прибыль</th><th class="num">Маржа</th></tr></thead><tbody>${l.map((x) => `<tr><td>${esc(x.name)}</td><td class="num">${n0(x.got)} шт.</td><td class="num">${rub(x.rev)}</td><td class="num">${rub(x.fee)}<small> ${pct(x.feePct)}</small></td><td class="num">${x.m === 'DBS' ? (x.ship ? rub(x.ship) : '<em>нет акта</em>') : '–'}</td><td class="num">${rub(x.profit)}</td><td class="num">${pct(x.margin)}</td></tr>`).join('')}</tbody></table></div></section>`;
 }
 
 // ---------- товары ----------
@@ -150,6 +162,7 @@ function stock(S) {
 function ads(S) {
   const [t, was] = pair(S), l = A.adsList(S.an, S.range);
   return `${kpis(S, ['promo', 'drr', 'eat', 'profit'], t, was)}
+  ${S.an.firstDone ? `<section><h2>Органика</h2>${kpis(S, ['org', 'orgShare', 'orgRev', 'orgRevShare'], t, was)}<p class="quiet">Доставленное, за которое Маркет не списал за буст продаж. Продажу он приписывает бусту, если покупатель пришёл с продвигаемого места. Это не значит, что без буста её бы не было.</p></section>` : ''}
   <section><h2>Реклама, % выручки по неделям</h2>${timeChart(S, 'ad', 'drr', { by: 'week', height: 170, range: long(S) })}</section>
   <section><h2>По товарам</h2><p class="quiet">Маркет не говорит, сколько заказов было бы без рекламы. Здесь видно, сколько прибыли она забирает и остаётся ли что-то после неё.</p>${l.length ? `<div class="scroll"><table class="wide sticky"><thead><tr><th>Товар</th><th>Итог</th><th class="num">Потратили</th><th class="num">% выручки</th><th class="num">Прибыль до рекламы</th><th class="num">Осталось</th></tr></thead><tbody>${l.map((x) => `<tr><td><a href="${link(x.sku)}">${esc(x.name)}</a></td><td><span class="dot ${{ good: 'good', bad: 'bad', warn: 'amber' }[A.ADS[x.state][1]] || ''}"></span>${A.ADS[x.state][0]}</td><td class="num">${rub(x.spent)}</td><td class="num">${pct(x.drr)}</td><td class="num">${rub(x.before)}</td><td class="num ${x.profit < 0 ? 'bad' : ''}">${rub(x.profit)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="quiet">За этот период расходов на рекламу нет.</p>'}</section>`;
 }

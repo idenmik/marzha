@@ -270,3 +270,62 @@ test('проверенные цены конкурентов: проверка �
   C.attachVerified(ps, files, '2026-12-30');
   assert.equal(ps[0].verified, undefined, 'старше двух недель не берём');
 });
+
+test('правки ассистента: проверка файла', () => {
+  const ok = { id: '20261214-1900', by: 'Ассистент', items: [{ sku: 'A', set: { cost: '2 025', extraRub: 175, boostPct: null }, why: 'накладная' }], batches: [{ op: 'put', batch: { id: 'g1', date: '2026-12-01', name: 'Gisou', cur: 'RUB', items: [{ sku: 'A', qty: 20, price: 2000 }], expenses: [{ name: 'Доставка', amount: 500 }] }, why: 'накладная' }] };
+  const p = C.parseEdits(ok);
+  assert.deepEqual(p.errors, []);
+  assert.deepEqual(p.items[0].set, { cost: 2025, extraRub: 175, boostPct: null });
+  assert.equal(C.batchCost(p.batches[0].batch).items[0].unit, 2025, '2000 ₽ и 500 ₽ доставки на 20 штук');
+  const bad = C.parseEdits({ id: 'x', items: [{ sku: 'A', set: { price: 1, cost: -5 }, why: '' }], batches: [{ op: 'put', batch: { date: 'вчера', items: [] }, why: 'x' }, { op: 'drop', why: 'x' }] });
+  assert.ok(bad.errors.some((e) => /price менять нельзя/.test(e)) && bad.errors.some((e) => /cost – число/.test(e)) && bad.errors.some((e) => /нужна причина/.test(e)));
+  assert.ok(bad.errors.some((e) => /дату закупки/.test(e)) && bad.errors.some((e) => /put или del/.test(e)));
+  assert.ok(C.parseEdits({ items: ok.items }).errors.some((e) => /^id/.test(e)), 'без id нельзя');
+});
+
+test('правки ассистента: применить, вернуть, повторить без вреда', () => {
+  const s0 = { ...C.DEFAULT_SETTINGS, sku: { A: { cost: 2200, targetPct: 20 } } }, b0 = [{ id: 'old', date: '2026-10-01', cur: 'RUB', items: [{ sku: 'B', qty: 5, price: 100 }], expenses: [] }];
+  const files = [
+    { file: '2.json', data: { id: '2', items: [{ sku: 'A', set: { targetPct: null }, why: 'общая цель' }] } },
+    { file: '1.json', data: { id: '1', items: [{ sku: 'A', set: { cost: 2025, hold: true }, why: 'накладная' }], batches: [{ op: 'del', id: 'old', why: 'дубль' }, { op: 'del', id: 'nope', why: 'нет такой' }] } },
+    { file: '3.json', data: { id: '3', items: [{ sku: 'A', set: { foo: 1 }, why: 'x' }] } },
+  ];
+  const r = C.applyEdits(s0, b0, files);
+  assert.deepEqual(r.applied.map((a) => a.id), ['1', '2'], 'по порядку имён, файл с ошибкой пропущен');
+  assert.deepEqual(r.settings.sku.A, { cost: 2025, hold: true });
+  assert.deepEqual(r.batches, []);
+  assert.deepEqual(s0.sku.A, { cost: 2200, targetPct: 20 }, 'исходные не тронуты');
+  assert.equal(r.applied[0].changes.length, 3, 'несуществующую закупку не удаляем');
+  // повтор по тем же значениям ничего не портит, применённые второй раз не берём
+  assert.deepEqual(C.putChanges(r.settings, r.batches, r.applied[0].changes).settings, r.settings);
+  assert.deepEqual(C.applyEdits(r.settings, r.batches, files, new Set(['1', '2'])).applied, []);
+  // вернуть по очереди с конца – получится как было
+  let x = { settings: r.settings, batches: r.batches };
+  for (const a of [...r.applied].reverse()) x = C.putChanges(x.settings, x.batches, [...a.changes].reverse(), 'before');
+  assert.deepEqual(x.settings.sku, s0.sku); assert.deepEqual(x.batches, b0);
+  // после правки руками меняли – видно, что именно
+  const hand = { ...r.settings, sku: { A: { ...r.settings.sku.A, cost: 2100 } } };
+  assert.deepEqual(C.changedSince(hand, r.batches, r.applied[0].changes).map((c) => c.field), ['cost']);
+});
+
+test('правки ассистента: крупные изменения помечаются', () => {
+  const p = { sku: 'A', price: 5000, fees: { FBS: [{ type: 'FEE', kind: 'pct', value: 10 }] }, fact: {} };
+  const before = { settings: { ...C.DEFAULT_SETTINGS, sku: { A: { cost: 2200 } } }, batches: [] };
+  const small = { settings: { ...C.DEFAULT_SETTINGS, sku: { A: { cost: 2025 } } }, batches: [] };
+  const big = { settings: { ...C.DEFAULT_SETTINGS, sku: { A: { cost: 1200 } } }, batches: [] };
+  const ch = [{ type: 'sku', sku: 'A', field: 'cost', before: 2200, after: 2025 }];
+  const i1 = C.editImpact([p], before, small, ch)[0];
+  assert.equal(i1.big, false); assert.equal(i1.costAfter, 2025); assert.ok(i1.minAfter < i1.minBefore);
+  const i2 = C.editImpact([p], before, big, [{ ...ch[0], after: 1200 }])[0];
+  assert.equal(i2.big, true); assert.match(i2.why, /себестоимость упала на 45%/);
+});
+
+test('доставка DBS по актам СДЭК: проверка файла и последний акт за месяц', () => {
+  const a = { id: 'a', month: '2026-11', source: 'Акт СДЭК за ноябрь', orders: [{ order: '65359754561', shipment: '1234567890', rub: 450.5, kind: 'доставка' }, { order: '65359754561', rub: 120, kind: 'возврат' }], unmatched: [{ shipment: null, rub: 300 }] };
+  assert.deepEqual(C.parseDelivery(a).errors, []);
+  const bad = C.parseDelivery({ ...a, orders: [{ order: 'abc', rub: 0 }, { order: '1234567', rub: 10, phone: '+79211234567' }], comment: 'звонить 8 921 123-45-67' });
+  assert.ok(bad.errors.some((e) => /order – номер/.test(e)) && bad.errors.some((e) => /Лишнее поле phone/.test(e)) && bad.errors.some((e) => /телефон/.test(e)));
+  const r = C.shipByOrder([{ file: '2026-11-1.json', data: a }, { file: '2026-11-2.json', data: { ...a, orders: [{ order: '65359754561', rub: 500 }], unmatched: [] } }, { file: '2026-10-1.json', data: { ...a, month: '2026-10', orders: [{ order: '1111111', rub: 200 }] } }]);
+  assert.deepEqual([...r.by], [['1111111', 200], ['65359754561', 500]], 'за ноябрь – только последний файл');
+  assert.deepEqual(r.lump, [{ month: '2026-10', rub: 300 }]);
+});

@@ -2,7 +2,7 @@
 // Один и тот же файл используют интерфейс, сборщик (tools/core.mjs) и исполнитель (core.mjs).
 // Правится только здесь, копии делает tools/sync.mjs.
 
-export const CORE_VERSION = 2;
+export const CORE_VERSION = 3;
 
 export const DEFAULT_SETTINGS = {
   v: 1,
@@ -311,6 +311,214 @@ export function whatIf(product, ctx, { cost, price, boost } = {}) {
   return { p, c, room: boostRoom(p, c, p.price), floors: floorsByBoost(p, c) };
 }
 
+// ---------- правки данных от ассистента ----------
+// Ассистент сам меняет себестоимость, закупки и свои значения товара: присылает файл edits/<id>.json
+// { id, created, by, comment,
+//   items: [{ sku, set: { cost, targetPct, boostPct, showsRub, extraRub, hold }, why }],
+//   batches: [{ op: 'put', batch: { id, date, name, cur, rates, items, expenses, alloc, arrives }, why } | { op: 'del', id, why }] }
+// null в set – убрать своё значение товара и брать общее. Сводка учитывает правку сразу, подлинник у исполнителя
+// меняет Маржа, когда её открывают, и пишет в журнал правок: что было, что стало, можно вернуть.
+export const EDIT_FIELDS = { cost: [0.01, 1e6], targetPct: [0, 1000], boostPct: [0, 100], showsRub: [0, 1e5], extraRub: [0, 1e5], hold: 'bool' };
+export const EDIT_NAMES = { cost: 'Себестоимость вручную', targetPct: 'Цель по прибыли, %', boostPct: 'Ставка буста продаж, %', showsRub: 'Буст показов, ₽ на штуку', extraRub: 'Упаковка, подарок и доставка до склада, ₽ на штуку', hold: 'Не давать советов' };
+export const EDIT_BIG = 0.3; // себестоимость или минимальная цена сдвинулась больше чем на 30% – помечаем в Марже
+const BATCH_ID = /^[\w.-]{1,60}$/;
+const CUR = /^[A-Z]{3}$/;
+
+function cleanBatch(b, fallbackId) {
+  const n = (x) => num(x);
+  const id = b?.id == null || b.id === '' ? fallbackId : text(b.id, 60);
+  const rates = {};
+  for (const [k, v] of Object.entries(b?.rates && typeof b.rates === 'object' ? b.rates : {}).slice(0, 10)) if (CUR.test(k) && pos(n(v))) rates[k] = n(v);
+  const out = {
+    id, date: text(b?.date, 10), name: text(b?.name, 120), cur: CUR.test(b?.cur) ? b.cur : 'RUB', rates,
+    items: (Array.isArray(b?.items) ? b.items : []).slice(0, 300).map((i) => ({ sku: text(i?.sku, 80), qty: n(i?.qty), price: n(i?.price), ...(pos(n(i?.weight)) ? { weight: n(i.weight) } : {}) })),
+    expenses: (Array.isArray(b?.expenses) ? b.expenses : []).slice(0, 30).map((x) => ({ name: text(x?.name, 80) || 'Расход', amount: n(x?.amount), cur: CUR.test(x?.cur) ? x.cur : 'RUB' })),
+    alloc: ['value', 'qty', 'weight'].includes(b?.alloc) ? b.alloc : 'value',
+  };
+  if (day(b?.arrives)) out.arrives = b.arrives;
+  return out;
+}
+
+export function parseEdits(x) {
+  const e = [], items = [], batches = [];
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return { errors: ['Файл правок не похож на JSON-объект'], items, batches };
+  const its = Array.isArray(x.items) ? x.items : [], bs = Array.isArray(x.batches) ? x.batches : [];
+  if (!its.length && !bs.length) e.push('В файле нет ни items, ни batches');
+  const fid = text(x.id, 60) || 'edit', seen = new Set(), seenB = new Set();
+  if (!BATCH_ID.test(fid) || fid === 'edit') e.push('id – имя файла без .json: латиница, цифры, точка, дефис');
+  for (const it of its.slice(0, 200)) {
+    const sku = text(it?.sku, 80), why = text(it?.why, 500), set = it?.set;
+    if (!sku) { e.push('Есть строка без sku'); continue; }
+    if (seen.has(sku)) { e.push(`Товар ${sku} повторяется`); continue; }
+    seen.add(sku);
+    if (!why) e.push(`${sku}: нужна причина (why)`);
+    if (!set || typeof set !== 'object' || Array.isArray(set) || !Object.keys(set).length) { e.push(`${sku}: нет set с полями`); continue; }
+    const out = {};
+    for (const [k, v] of Object.entries(set)) {
+      const lim = EDIT_FIELDS[k];
+      if (!lim) { e.push(`${sku}: поле ${k} менять нельзя, можно ${Object.keys(EDIT_FIELDS).join(', ')}`); continue; }
+      if (v === null) { out[k] = null; continue; }
+      if (lim === 'bool') { if (typeof v !== 'boolean') e.push(`${sku}: ${k} – true или false`); else out[k] = v || null; continue; }
+      const v2 = num(v);
+      if (v2 == null || v2 < lim[0] || v2 > lim[1]) { e.push(`${sku}: ${k} – число от ${lim[0]} до ${lim[1]} или null`); continue; }
+      out[k] = r2(v2);
+    }
+    if (Object.keys(out).length) items.push({ sku, set: out, why });
+  }
+  bs.slice(0, 20).forEach((b, i) => {
+    const why = text(b?.why, 500);
+    if (!why) e.push(`Закупка ${i + 1}: нужна причина (why)`);
+    if (b?.op === 'del') {
+      const id = text(b.id, 60);
+      if (!BATCH_ID.test(id)) { e.push(`Закупка ${i + 1}: для удаления нужен id`); return; }
+      if (seenB.has(id)) { e.push(`Закупка ${id} повторяется`); return; }
+      seenB.add(id); batches.push({ op: 'del', id, why });
+      return;
+    }
+    if (b?.op !== 'put') { e.push(`Закупка ${i + 1}: op – put или del`); return; }
+    const c = cleanBatch(b.batch, `${fid}-${i + 1}`);
+    if (!BATCH_ID.test(c.id)) { e.push(`Закупка ${i + 1}: id – латиница, цифры, точка, дефис, до 60 знаков`); return; }
+    if (seenB.has(c.id)) { e.push(`Закупка ${c.id} повторяется`); return; }
+    seenB.add(c.id);
+    const be = batchErrors(c);
+    if (be.length) { e.push(...be.map((m) => `Закупка ${c.id}: ${m}`)); return; }
+    batches.push({ op: 'put', batch: c, why });
+  });
+  return { id: fid, created: x.created || null, by: text(x.by, 40) || 'Ассистент', comment: text(x.comment, 1000), errors: e, items, batches };
+}
+
+// Изменения одной правки: [{ type: 'sku', sku, field, before, after, why } | { type: 'batch', id, before, after, why }]
+function changesOf(settings, batches, p) {
+  const out = [];
+  for (const it of p.items) for (const [field, after] of Object.entries(it.set)) {
+    const before = settings.sku?.[it.sku]?.[field] ?? null;
+    if (before !== after) out.push({ type: 'sku', sku: it.sku, field, before, after, why: it.why });
+  }
+  for (const b of p.batches) {
+    const before = batches.find((x) => x.id === (b.op === 'del' ? b.id : b.batch.id)) || null;
+    if (b.op === 'del' && !before) continue;
+    const after = b.op === 'del' ? null : b.batch;
+    if (JSON.stringify(before) !== JSON.stringify(after)) out.push({ type: 'batch', id: b.op === 'del' ? b.id : b.batch.id, before, after, why: b.why });
+  }
+  return out;
+}
+
+// Поставить значения «стало» (way 'after') или «было» (way 'before'). Повторный вызов ничего не портит.
+export function putChanges(settings, batches, changes, way = 'after') {
+  const s = { ...settings, sku: { ...(settings.sku || {}) } };
+  let list = [...(batches || [])];
+  for (const c of changes) {
+    const v = c[way];
+    if (c.type === 'sku') {
+      const o = { ...(s.sku[c.sku] || {}) };
+      if (v == null) delete o[c.field]; else o[c.field] = v;
+      if (Object.keys(o).length) s.sku[c.sku] = o; else delete s.sku[c.sku];
+    } else {
+      list = list.filter((b) => b.id !== c.id);
+      if (v) list.push(structuredClone(v));
+    }
+  }
+  return { settings: s, batches: list };
+}
+
+// Что сейчас не совпадает со «стало»: значит, после правки это уже меняли руками
+export function changedSince(settings, batches, changes) {
+  return changes.filter((c) => {
+    const now = c.type === 'sku' ? settings.sku?.[c.sku]?.[c.field] ?? null : (batches || []).find((b) => b.id === c.id) || null;
+    return JSON.stringify(now) !== JSON.stringify(c.after ?? null);
+  });
+}
+
+// Наложить ещё не учтённые правки. files: [{ file, data }], done: id правок из журнала (применённые и отменённые).
+// → { settings, batches, applied: [{ id, file, by, created, comment, changes }] }
+export function applyEdits(settings, batches, files, done = new Set()) {
+  let s = settings, list = batches || [];
+  const applied = [];
+  for (const f of [...(files || [])].sort((a, b) => (a.file < b.file ? -1 : 1))) {
+    if (!f?.data) continue;
+    const p = parseEdits(f.data), id = p.id;
+    if (done.has(id) || p.errors.length) continue;
+    const changes = changesOf(s, list, p);
+    ({ settings: s, batches: list } = putChanges(s, list, changes));
+    applied.push({ id, file: f.file, by: p.by, created: p.created, comment: p.comment, changes });
+  }
+  return { settings: s, batches: list, applied };
+}
+
+// Как правка сдвинула себестоимость и минимальную цену. products – каталог, ctx – { settings, batches } до и после.
+export function editImpact(products, before, after, changes) {
+  const skus = new Set();
+  for (const c of changes) {
+    if (c.type === 'sku') skus.add(c.sku);
+    else for (const b of [c.before, c.after]) for (const i of b?.items || []) skus.add(i.sku);
+  }
+  const weights = Object.fromEntries(products.map((p) => [p.sku, p.dims?.weight || 0]));
+  const out = [];
+  for (const sku of skus) {
+    const p = products.find((x) => x.sku === sku);
+    if (!p) continue;
+    const a = calc(p, { ...before, weights }), b = calc(p, { ...after, weights });
+    const ca = a.cost?.value ?? null, cb = b.cost?.value ?? null, why = [];
+    if (ca && cb && Math.abs(cb / ca - 1) >= EDIT_BIG) why.push(`себестоимость ${cb > ca ? 'выросла' : 'упала'} на ${Math.round(Math.abs(cb / ca - 1) * 100)}%`);
+    if (ca && !cb) why.push('себестоимость пропала');
+    if (a.min && b.min && Math.abs(b.min / a.min - 1) >= EDIT_BIG) why.push(`минимальная цена ${b.min > a.min ? 'выросла' : 'упала'} на ${Math.round(Math.abs(b.min / a.min - 1) * 100)}%`);
+    const own = (ctx) => ctx.settings.sku?.[sku] || {};
+    if (!own(before).hold && own(after).hold) why.push('советы по товару выключены');
+    out.push({ sku, costBefore: ca, costAfter: cb, minBefore: a.min ?? null, minAfter: b.min ?? null, big: why.length > 0, why: why.join(', ') });
+  }
+  for (const c of changes) if (c.type === 'batch' && c.before && !c.after) out.push({ batch: c.id, big: true, why: `удалена закупка «${c.before.name || c.id}»` });
+  return out;
+}
+
+// ---------- доставка DBS по актам СДЭК ----------
+// Ассистент разбирает месячный акт и присылает delivery/<ГГГГ-ММ>-<метка>.json без персональных данных:
+// { id, month: 'ГГГГ-ММ', created, by, source, comment, orders: [{ order, shipment, rub, kind }], unmatched: [{ shipment, rub, kind }] }
+// order – номер заказа Маркета, rub – сколько заплатили СДЭК (минус – вернули). Новый файл за тот же месяц заменяет старый целиком.
+export const SHIP_KINDS = ['доставка', 'возврат', 'доплата', 'страховка', 'хранение', 'прочее'];
+const PHONE = /(\+7|\b8)[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}/;
+export function parseDelivery(x) {
+  const e = [], orders = [], unmatched = [];
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return { errors: ['Файл доставки не похож на JSON-объект'], orders, unmatched };
+  // только эти поля: файл попадает в репу как есть, лишнего (имён, адресов, телефонов) в нём быть не должно
+  const TOP = ['id', 'month', 'created', 'by', 'source', 'comment', 'orders', 'unmatched'], ROWK = ['order', 'shipment', 'rub', 'kind'];
+  for (const k of Object.keys(x)) if (!TOP.includes(k)) e.push(`Лишнее поле ${k}: можно только ${TOP.join(', ')}`);
+  for (const [list, keys] of [[x.orders, ROWK], [x.unmatched, ROWK.slice(1)]]) for (const r of Array.isArray(list) ? list : []) for (const k of Object.keys(r || {})) if (!keys.includes(k)) { e.push(`Лишнее поле ${k} в строке: можно только ${keys.join(', ')}`); break; }
+  const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(x.month) ? x.month : null;
+  if (!month) e.push('month – месяц акта ГГГГ-ММ');
+  const free = [text(x.source, 200), text(x.comment, 500)];
+  if ([...free, text(x.by, 40)].some((t) => PHONE.test(t))) e.push('В source, comment или by похоже на телефон: персональные данные в файл не пишем');
+  const kind = (k) => (SHIP_KINDS.includes(k) ? k : 'прочее');
+  const ship = (v) => (v == null || v === '' ? null : /^[\w-]{3,40}$/.test(String(v)) ? String(v) : false);
+  (Array.isArray(x.orders) ? x.orders : []).slice(0, 3000).forEach((r, i) => {
+    const order = String(r?.order ?? '').trim(), rub = num(r?.rub), sh = ship(r?.shipment);
+    if (!/^\d{5,20}$/.test(order)) { e.push(`orders[${i}]: order – номер заказа Маркета, только цифры`); return; }
+    if (rub == null || rub === 0 || Math.abs(rub) > 1e5) { e.push(`orders[${i}]: rub – сумма, не ноль, не больше 100 000 по модулю`); return; }
+    if (sh === false) { e.push(`orders[${i}]: shipment – номер отправления, латиница и цифры`); return; }
+    orders.push({ order, shipment: sh, rub: r2(rub), kind: kind(r?.kind) });
+  });
+  (Array.isArray(x.unmatched) ? x.unmatched : []).slice(0, 1000).forEach((r, i) => {
+    const rub = num(r?.rub), sh = ship(r?.shipment);
+    if (rub == null || Math.abs(rub) > 1e5 || sh === false) { e.push(`unmatched[${i}]: нужны shipment и rub`); return; }
+    unmatched.push({ shipment: sh, rub: r2(rub), kind: kind(r?.kind) });
+  });
+  if (!orders.length && !unmatched.length) e.push('В файле нет ни orders, ни unmatched');
+  return { id: text(x.id, 60), month, created: x.created || null, by: text(x.by, 40) || 'Ассистент', source: free[0], comment: free[1], errors: e, orders, unmatched };
+}
+
+// Последний файл за каждый месяц → Map(номер заказа → рубли за все строки). files: [{ file, data }]
+export function shipByOrder(files) {
+  const last = new Map();
+  for (const f of [...(files || [])].sort((a, b) => (a.file < b.file ? -1 : 1))) {
+    const p = f?.data ? parseDelivery(f.data) : null;
+    if (p && !p.errors.length) last.set(p.month, { ...p, file: f.file });
+  }
+  const by = new Map(), monthOf = new Map();
+  for (const p of last.values()) for (const r of p.orders) { by.set(r.order, r2((by.get(r.order) || 0) + r.rub)); monthOf.set(r.order, p.month); }
+  // строки без номера заказа – суммой за месяц, их делят по доставленным заказам DBS
+  const lump = [...last.values()].map((p) => ({ month: p.month, rub: r2(p.unmatched.reduce((t, r) => t + r.rub, 0)) })).filter((x) => x.rub);
+  return { by, monthOf, lump, months: [...last.values()].map((p) => ({ month: p.month, file: p.file, orders: p.orders.length, rub: r2(p.orders.reduce((t, r) => t + r.rub, 0)), unmatched: p.unmatched.length, unmatchedRub: r2(p.unmatched.reduce((t, r) => t + r.rub, 0)) })).sort((a, b) => (a.month < b.month ? -1 : 1)) };
+}
+
 // ---------- совет по цене ----------
 // Возвращает { action, price, title, text, level }. level: 3 — срочно, 2 — стоит сделать, 1 — к сведению, 0 — всё хорошо.
 export const rub = (x) => `${Math.round(x).toLocaleString('ru-RU').replace(/\s/g, '\u00a0')}\u00a0₽`;
@@ -331,7 +539,7 @@ export function rival(product) {
 
 // ---------- проверенные цены конкурентов ----------
 // Ассистент сам ищет продавцов настоящего товара и присылает файл research/<id>.json:
-// { id, created, by, items: [{ sku, checked: 'ГГГГ-ММ-ДД', price, seller, link, note, sellers: [{ name, price, years, verdict, why, link }] }] }
+// { id, created, by, items: [{ sku, checked: 'ГГГГ-ММ-ДД', price, seller, link, note, sellers: [{ name, price, years, stock, verdict, why, link }] }] }
 // price – самая низкая цена настоящего товара у надёжного продавца. null – настоящих продавцов, кроме нас, не нашёл.
 export const VERIFIED_DAYS = 14;
 export const VERDICTS = ['оригинал', 'подделка', 'не ясно'];
@@ -350,7 +558,7 @@ export function parseResearch(x) {
     if (it.price != null && !pos(price)) { e.push(`${sku}: price – число больше нуля или null`); continue; }
     if (!day(it.checked)) { e.push(`${sku}: checked – дата проверки ГГГГ-ММ-ДД`); continue; }
     if (price != null && !url(it.link)) { e.push(`${sku}: нужна ссылка link на предложение проверенного продавца`); continue; }
-    const sellers = (Array.isArray(it.sellers) ? it.sellers : []).slice(0, 30).map((y) => ({ name: text(y?.name, 80), price: num(y?.price), years: num(y?.years), verdict: VERDICTS.includes(y?.verdict) ? y.verdict : 'не ясно', why: text(y?.why, 300), link: url(y?.link) ? y.link : null }));
+    const sellers = (Array.isArray(it.sellers) ? it.sellers : []).slice(0, 30).map((y) => ({ name: text(y?.name, 80), price: num(y?.price), years: num(y?.years), stock: num(y?.stock), verdict: VERDICTS.includes(y?.verdict) ? y.verdict : 'не ясно', why: text(y?.why, 300), link: url(y?.link) ? y.link : null }));
     if (!sellers.length) { e.push(`${sku}: в sellers нет ни одного проверенного продавца`); continue; }
     if (price != null && !sellers.some((y) => y.verdict === 'оригинал' && y.price != null && Math.abs(y.price - price) < 1)) { e.push(`${sku}: price должна быть ценой одного из продавцов с вердиктом «оригинал»`); continue; }
     items.push({ sku, checked: it.checked, price: price == null ? null : Math.round(price), seller: text(it.seller, 80), link: url(it.link) ? it.link : null, note: text(it.note, 500), sellers });
@@ -503,12 +711,13 @@ export function computeAll(products, ctx) {
 }
 
 // Короткий файл для ассистента: строка на товар, понятные имена полей.
-export function aiSummary(rows, { settings, limits, status, now }) {
+export function aiSummary(rows, { settings, limits, status, now, edits = null }) {
   const s = { ...DEFAULT_SETTINGS, ...settings };
   return {
     'версия_формул': CORE_VERSION,
     'обновлено': now,
     'данные_маркета_от': status?.updated || null,
+    ...(edits ? { 'правки_ассистента': edits } : {}),
     'настройки': {
       'цель_прибыли_процент': s.target.pct,
       'цель_считается_от': s.target.mode === 'cost' ? 'себестоимости' : 'цены продажи',
@@ -523,6 +732,10 @@ export function aiSummary(rows, { settings, limits, status, now }) {
       'ссылка': p.url || null,
       'цена_сейчас': p.price ?? null,
       'себестоимость': c.cost?.value ?? null,
+      'себестоимость_откуда': c.cost?.label ?? null,
+      // круглая ручная себестоимость часто приблизительная: повод попросить документы и посчитать закупку
+      'себестоимость_круглая': c.cost?.src === 'manual' && c.cost.value % 50 === 0,
+      'свои_значения_товара': s.sku?.[p.sku] || null,
       'минимальная_цена': c.min,
       'минимальная_без_продвижения': c.minNoPromo,
       'цена_в_ноль': c.zero,

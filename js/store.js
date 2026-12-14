@@ -1,5 +1,5 @@
 // Данные: живое хранилище в двух приватных репах или демо в памяти. Оба с одинаковыми методами.
-import { DEFAULT_LIMITS, DEFAULT_SETTINGS, attachVerified } from './core.js';
+import { DEFAULT_LIMITS, DEFAULT_SETTINGS, attachVerified, putChanges } from './core.js';
 import { Repo } from './gh.js';
 import { addDays, today } from './ui.js';
 
@@ -42,11 +42,16 @@ export class Live {
     const D = (p) => this.data.getJSON(p).then((r) => r?.data ?? null);
     const E = (p) => this.exec.getJSON(p).then((r) => r?.data ?? null);
     this.months = new Set(lastMonths(4));
-    const [cat, status, shop, h, settings, batches, limits, decisions, state, journal, plist, rlist] = await Promise.all([
+    const [cat, status, shop, h, settings, batches, limits, decisions, state, journal, plist, rlist, elist, elog] = await Promise.all([
       D('market/products.json'), D('status.json'), D('market/shop.json'), this.days([...this.months]),
       E('settings.json'), E('batches.json'), E('limits.json'), E('decisions.json'), E('state.json'),
       Promise.all(lastMonths(3).map((m) => E(`journal/${m}.json`))), this.data.list('proposals'), this.data.list('research').catch(() => []),
+      this.data.list('edits').catch(() => []), E('edits.json'),
     ]);
+    // правки ассистента: читаем только те, которых ещё нет в журнале (имя файла = id правки)
+    const known = new Set((elog?.edits || []).map((e) => e.id));
+    const enames = (elist || []).map((f) => f.name).filter((f) => /^[\w.-]+\.json$/.test(f) && !known.has(f.replace(/\.json$/, ''))).sort().slice(0, 100);
+    const edits = await Promise.all(enames.map(async (f) => { try { return { file: f, data: await D(`edits/${f}`) }; } catch { return { file: f, data: null }; } }));
     const names = plist.map((f) => f.name).filter((f) => /^[\w.-]+\.json$/.test(f)).sort().reverse().slice(0, 15);
     const proposals = await Promise.all(names.map(async (f) => {
       try { return { file: f, data: await D(`proposals/${f}`) }; } catch { return { file: f, data: null }; }
@@ -59,15 +64,15 @@ export class Live {
     return {
       products: freshPrices(cat?.products || [], entries, status?.parts?.catalog?.ok), meta: cat?.meta || {}, status: status || {}, shop: shop || {}, ...h, proposals,
       settings: { ...DEFAULT_SETTINGS, ...settings }, batches: batches?.batches || [], limits: { ...DEFAULT_LIMITS, ...limits },
-      decisions: decisions?.decisions || {}, state, journal: entries,
+      decisions: decisions?.decisions || {}, state, journal: entries, edits, editLog: elog?.edits || [],
     };
   }
 
   // История по дням: файл на месяц, грузим только нужные месяцы
   async days(months) {
     const get = async (dir) => Object.assign({}, ...(await Promise.all(months.map((m) => this.data.getJSON(`market/${dir}/${m}.json`)))).map((x) => x?.data.days || {}));
-    const [hist, sales, orders] = await Promise.all([get('hist'), get('sales'), get('orders')]);
-    return { hist, sales, orders };
+    const [hist, sales, orders, done] = await Promise.all([get('hist'), get('sales'), get('orders'), get('done')]);
+    return { hist, sales, orders, done };
   }
   // Догрузить историю с указанного дня. null – всё уже есть.
   async more(from) {
@@ -80,11 +85,32 @@ export class Live {
   }
 
   // Подлинник лежит у исполнителя, копия – в репе с данными: её видят сборщик и ассистент.
-  async owner(file, fn, init, msg) {
+  // quiet: копию сохранить без пересчёта сводки – он уже был или будет следующим шагом.
+  async owner(file, fn, init, msg, quiet = false) {
     const r = await this.exec.mutateJSON(file, fn, msg, init);
-    try { await this.data.mutateJSON(`owner/${file}`, () => r.data, msg, init); } catch (e) { e.message = `Сохранено, но копия для ассистента не обновилась: ${e.message}`; e.partial = r.data; throw e; }
+    try { await this.data.mutateJSON(`owner/${file}`, () => r.data, quiet ? `${msg} [skip ci]` : msg, init); } catch (e) { e.message = `Сохранено, но копия для ассистента не обновилась: ${e.message}`; e.partial = r.data; throw e; }
     return r.data;
   }
+
+  // Правки ассистента. Журнал сначала пишется «применяется» со всеми «было», потом меняются закупки и настройки,
+  // потом журнал «применено». Если оборвётся посередине, при следующем открытии допишется по тем же значениям.
+  async applyEdits(entries) {
+    const at = new Date().toISOString(), ids = new Set(entries.map((e) => e.id));
+    await this.exec.mutateJSON('edits.json', (s) => ({ edits: [...(s.edits || []).filter((e) => !ids.has(e.id)), ...entries.map((e) => ({ ...e, state: 'applying', at }))].slice(-200) }), 'Правки ассистента: начало', { edits: [] });
+    return this.putEdits(entries, 'after', 'applied', at);
+  }
+  async putEdits(entries, way, state, at) {
+    const changes = entries.flatMap((e) => (way === 'after' ? e.changes : [...e.changes].reverse()));
+    const ids = new Set(entries.map((e) => e.id)), msg = state === 'reverted' ? 'Правка ассистента отменена' : 'Правки ассистента';
+    let batches = null, settings = null;
+    if (changes.some((c) => c.type === 'batch')) batches = (await this.owner('batches.json', (s) => ({ batches: putChanges(DEFAULT_SETTINGS, s.batches || [], changes.filter((c) => c.type === 'batch'), way).batches }), { batches: [] }, msg, true)).batches;
+    if (changes.some((c) => c.type === 'sku')) settings = await this.owner('settings.json', (s) => putChanges({ ...DEFAULT_SETTINGS, ...s }, [], changes.filter((c) => c.type === 'sku'), way).settings, {}, msg, true);
+    // журнал – последним и с пересчётом сводки только при отмене: при применении сводка уже их учла
+    const log = await this.owner('edits.json', (s) => ({ edits: (s.edits || []).map((e) => (ids.has(e.id) ? { ...e, state, ...(state === 'reverted' ? { revertedAt: at } : { at }) } : e)) }), { edits: [] }, msg, state !== 'reverted');
+    return { batches, settings, log: log.edits };
+  }
+  revertEdit(entry) { return this.putEdits([entry], 'before', 'reverted', new Date().toISOString()); }
+  async seenEdits(ids) { const set = new Set(ids); return (await this.owner('edits.json', (s) => ({ edits: (s.edits || []).map((e) => (set.has(e.id) ? { ...e, seen: true } : e)) }), { edits: [] }, 'Правки ассистента просмотрены', true)).edits; }
   saveSettings(fn) { return this.owner('settings.json', (s) => fn({ ...DEFAULT_SETTINGS, ...s }), {}, 'Настройки расчёта'); }
   saveLimits(fn) { return this.owner('limits.json', (s) => fn({ ...DEFAULT_LIMITS, ...s }), {}, 'Лимиты смены цен'); }
   async saveBatches(fn) { return (await this.owner('batches.json', (s) => ({ batches: fn(s.batches || []) }), { batches: [] }, 'Закупки')).batches; }

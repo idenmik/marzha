@@ -1,5 +1,5 @@
 // Состояние, переходы и действия.
-import { batchErrors, computeAll, num } from './core.js';
+import { applyEdits, batchErrors, changedSince, computeAll, editImpact, num } from './core.js';
 import * as AN from './analytics.js';
 import * as AV from './aviews.js';
 import { hover, hoverMap } from './charts.js';
@@ -20,9 +20,26 @@ let store = null;
 function recompute() {
   S.rows = computeAll(S.db.products, { settings: S.db.settings, batches: S.db.batches });
   S.by = new Map(S.rows.map((r) => [r.p.sku, r]));
-  S.full = AN.prepare({ rows: S.rows, sales: S.db.sales, orders: S.db.orders, hist: S.db.hist, settings: S.db.settings, batches: S.db.batches, today: today() });
+  S.full = AN.prepare({ rows: S.rows, sales: S.db.sales, orders: S.db.orders, done: S.db.done, hist: S.db.hist, settings: S.db.settings, batches: S.db.batches, today: today() });
   S.an = S.live ? inStock(S.full) : S.full;
   S.range = AN.period(S.range.id, today(), S.custom);
+}
+
+// Правки ассистента: сводка их уже учла, а подлинник у исполнителя меняем здесь, при открытии Маржи
+async function syncEdits() {
+  const log = S.db.editLog || [], stuck = log.filter((e) => e.state === 'applying');
+  const fresh = applyEdits(S.db.settings, S.db.batches, S.db.edits || [], new Set(log.map((e) => e.id)));
+  if (!stuck.length && !fresh.applied.length) return 0;
+  const before = { settings: S.db.settings, batches: S.db.batches }, after = { settings: fresh.settings, batches: fresh.batches };
+  const entries = fresh.applied.map((e) => ({ ...e, impact: editImpact(S.db.products, before, after, e.changes) }));
+  try {
+    const r = stuck.length ? await store.putEdits(stuck, 'after', 'applied', new Date().toISOString()) : null;
+    const x = entries.length ? await store.applyEdits(entries) : r;
+    if (x.settings) S.db.settings = { ...S.db.settings, ...x.settings };
+    if (x.batches) S.db.batches = x.batches;
+    S.db.editLog = x.log;
+    return entries.length + stuck.length;
+  } catch (e) { toast(`Правки ассистента не применились: ${say(e)}. Попробую при следующем открытии`, 'bad'); return 0; }
 }
 
 async function enter(st, { demo = false, conn = null } = {}) {
@@ -32,7 +49,9 @@ async function enter(st, { demo = false, conn = null } = {}) {
   $('#view').innerHTML = '<p class="loading">Загружаю данные…</p>';
   S.db = await store.load();
   S.cart.clear();
+  const n = await syncEdits();
   recompute();
+  if (n) toast(`Ассистент поменял данные: ${n} ${plural(n, 'правка', 'правки', 'правок')}. Подробности в «Заявках»`);
   document.body.classList.add('in');
   draw();
   touch();
@@ -43,9 +62,11 @@ async function refresh(quiet) {
   S.busy = true;
   try {
     S.db = await store.load();
+    const n = await syncEdits();
     recompute();
     draw();
-    if (!quiet) toast('Данные обновлены');
+    if (n) toast(`Ассистент поменял данные: ${n} ${plural(n, 'правка', 'правки', 'правок')}. Подробности в «Заявках»`);
+    else if (!quiet) toast('Данные обновлены');
   } catch (e) { toast(say(e), 'bad'); } finally { S.busy = false; }
 }
 
@@ -118,7 +139,7 @@ async function setRange(id, custom) {
   document.body.classList.add('saving');
   try {
     const h = await store.more(R.prev.from);
-    if (h) { for (const k of ['sales', 'orders', 'hist']) S.db[k] = { ...h[k], ...S.db[k] }; S.range = R; recompute(); }
+    if (h) { for (const k of ['sales', 'orders', 'done', 'hist']) S.db[k] = { ...h[k], ...S.db[k] }; S.range = R; recompute(); }
     S.range = R;
   } finally { document.body.classList.remove('saving'); }
   S.limit = 60;
@@ -229,6 +250,14 @@ function batchDraw() {
 
 // ---------- события ----------
 const acts = {
+  'edit-undo': async (d) => {
+    const e = S.db.editLog.find((x) => x.id === d.id);
+    if (!e) return;
+    const late = changedSince(S.db.settings, S.db.batches, e.changes);
+    if (!(await ask('Вернуть как было до правки ассистента?', { text: late.length ? `После правки это уже меняли (${late.length} ${plural(late.length, 'значение', 'значения', 'значений')}). Вернуть всё равно?` : 'Себестоимость и минимальные цены пересчитаются.', yes: 'Вернуть' }))) return;
+    await save(async () => { const r = await store.revertEdit(e); if (r.settings) S.db.settings = { ...S.db.settings, ...r.settings }; if (r.batches) S.db.batches = r.batches; S.db.editLog = r.log; }, 'Вернул как было');
+  },
+  'edits-seen': async () => { const ids = S.db.editLog.filter((e) => !e.seen).map((e) => e.id); if (ids.length) await save(async () => { S.db.editLog = await store.seenEdits(ids); }, 'Отмечено'); },
   demo: () => enter(new Demo(), { demo: true }),
   exit: () => leave(),
   lock: () => leave(),

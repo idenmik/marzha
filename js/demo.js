@@ -1,5 +1,5 @@
 // Выдуманный магазин, чтобы всё потрогать без ключа и токена. Полгода истории, живёт в памяти вкладки: перезагрузили страницу – начали заново.
-import { DEFAULT_LIMITS, DEFAULT_SETTINGS, attachVerified, checkChange } from './core.js';
+import { DEFAULT_LIMITS, DEFAULT_SETTINGS, attachVerified, checkChange, putChanges } from './core.js';
 import { newId } from './store.js';
 import { addDays, today } from './ui.js';
 
@@ -111,6 +111,17 @@ function build() {
     });
   });
 
+  // ---------- деньги по дню доставки: заказ доезжает за три дня; часть товаров везём сами (DBS), часть – Экспресс ----------
+  const done = {}, mod = new Map(products.map((p, i) => [p.sku, i % 4 === 1 ? 'DBS' : i % 7 === 3 ? 'EXPRESS' : 'FBS']));
+  for (const [d, row] of Object.entries(orders)) for (const [sku, o] of Object.entries(row)) {
+    if (!o.got && !o.loss) continue;
+    const e = addDays(d, 3) < T ? addDays(d, 3) : addDays(T, -1), m = mod.get(sku), org = Math.floor(o.got * 0.25), ship = m === 'DBS' ? o.got * 140 : 0;
+    const x = { got: o.got, rev: o.rev, fee: o.fee, boost: o.boost, loss: o.loss, ship, org, orgRev: o.got ? (o.rev * org) / o.got : 0 };
+    const r = ((done[e] ||= {})[sku] ||= { got: 0, rev: 0, fee: 0, boost: 0, loss: 0, ship: 0, bid: 0, bidRev: 0, org: 0, orgRev: 0, by: {} });
+    const b = (r.by[m] ||= { got: 0, rev: 0, fee: 0, boost: 0, loss: 0, ship: 0, org: 0 });
+    for (const k of Object.keys(x)) { r[k] += x[k]; if (k in b) b[k] += x[k]; }
+  }
+
   // ---------- закупки: количество подобрано так, чтобы продажи и остатки сходились ----------
   const line = (i, qty, price) => ({ sku: products[i].sku, qty: Math.max(1, Math.round(qty)), price: Math.round(price * 100) / 100, weight: products[i].dims.weight });
   const own = LIST.map((x, i) => i).filter((i) => !LIST[i][9].noCost && !LIST[i][9].trial && !LIST[i][9].dead), third = (n) => own.filter((_, j) => j % 3 === n);
@@ -176,7 +187,9 @@ function build() {
   const now = ago(0, 1), part = (title, note, d = 0) => ({ title, ok: ago(d, 1), note: note || null });
   const sku = (n) => products[n].sku, at = (f) => LIST.findIndex((x) => x[9][f]);
   return {
-    products, sales, hist, orders, proposals, batches, decisions, journal, state: { ok: true, at: ago(5) },
+    products, sales, hist, orders, done, proposals, batches, decisions, journal, state: { ok: true, at: ago(5) }, editLog: [],
+    // ассистент уточнил себестоимость по закупочному документу и добавил подарок в упаковку
+    edits: [{ file: 'demo-e1.json', data: { id: 'demo-e1', created: ago(0, 3), by: 'Ассистент', comment: 'Себестоимость по накладной вместо круглой цифры, подарок – в расходы на штуку.', items: [{ sku: sku(13), set: { cost: 612.5, extraRub: 37 }, why: 'Накладная: 580 ₽ за штуку и 650 ₽ доставки на 20 шт. Подарок 25 ₽ и упаковка 12 ₽ на каждую продажу.' }, { sku: sku(at('dead')), set: { cost: 241 }, why: 'Владелец прислал счёт: 241 ₽ вместо 372 ₽.' }] } }],
     meta: { business: { name: 'Демо-магазин', onlyDefaultPrice: true, subscription: 'NONE' }, shops: [{ id: 1, name: 'Демо-магазин', model: 'FBS' }], date: T },
     status: { ok: true, updated: now, parts: { shops: part('Магазины и кабинет'), catalog: part('Каталог и цены', `товаров: ${products.length}`), quarantine: part('Карантин цен', 'в карантине: 1'), stocks: part('Остатки'), fees: part('Тарифы Маркета'), orders: part('Заказы и фактические комиссии'), promos: part('Акции', 'акций: 2'), market: part('Цены конкурентов', `цены рынка есть у ${products.length - 1} из ${products.length} товаров`), sales: part('Показы и продажи по дням'), boost: part('Расходы на буст продаж'), shows: part('Расходы на буст показов'), weeks: part('Показатели по неделям'), months: part('Показатели по месяцам', '', 2), geo: part('География продаж', '', 4), rank: { title: 'Место в категории', ok: ago(1, 1), error: 'Маркет готовил отчёт дольше 10 минут', failed: now } } },
     shop: { weeks, months, geo, rank },
@@ -197,6 +210,14 @@ export class Demo {
   async saveLimits(fn) { return structuredClone((this.db.limits = fn(structuredClone(this.db.limits)))); }
   async saveBatches(fn) { return structuredClone((this.db.batches = fn(structuredClone(this.db.batches)))); }
   async decide(id, d) { this.db.decisions[id] = d; return structuredClone(this.db.decisions); }
+  async applyEdits(entries) { const at = new Date().toISOString(); this.db.editLog = [...this.db.editLog, ...entries.map((e) => ({ ...e, state: 'applied', at }))]; return this.putEdits(entries, 'after'); }
+  putEdits(entries, way) {
+    const r = putChanges(this.db.settings, this.db.batches, entries.flatMap((e) => (way === 'after' ? e.changes : [...e.changes].reverse())), way);
+    this.db.settings = r.settings; this.db.batches = r.batches;
+    return structuredClone({ settings: r.settings, batches: r.batches, log: this.db.editLog });
+  }
+  async revertEdit(entry) { this.db.editLog = this.db.editLog.map((e) => (e.id === entry.id ? { ...e, state: 'reverted', revertedAt: new Date().toISOString() } : e)); return this.putEdits([entry], 'before'); }
+  async seenEdits(ids) { this.db.editLog = this.db.editLog.map((e) => (ids.includes(e.id) ? { ...e, seen: true } : e)); return structuredClone(this.db.editLog); }
   async approve({ items, kind = 'change', proposal = null }) {
     const id = newId(), at = new Date().toISOString();
     const rows = items.map((i) => {
