@@ -317,7 +317,7 @@ export function whatIf(product, ctx, { cost, price, boost } = {}) {
 //   items: [{ sku, set: { cost, targetPct, boostPct, showsRub, extraRub, hold }, why }],
 //   batches: [{ op: 'put', batch: { id, date, name, cur, rates, items, expenses, alloc, arrives }, why } | { op: 'del', id, why }] }
 // null в set – убрать своё значение товара и брать общее. Сводка учитывает правку сразу, подлинник у исполнителя
-// меняет Маржа, когда её открывают, и пишет в журнал правок: что было, что стало, можно вернуть.
+// меняет Моржа, когда её открывают, и пишет в журнал правок: что было, что стало, можно вернуть.
 export const EDIT_FIELDS = { cost: [0.01, 1e6], targetPct: [0, 1000], boostPct: [0, 100], showsRub: [0, 1e5], extraRub: [0, 1e5], hold: 'bool' };
 export const EDIT_NAMES = { cost: 'Себестоимость вручную', targetPct: 'Цель по прибыли, %', boostPct: 'Ставка буста продаж, %', showsRub: 'Буст показов, ₽ на штуку', extraRub: 'Упаковка, подарок и доставка до склада, ₽ на штуку', hold: 'Не давать советов' };
 export const EDIT_BIG = 0.3; // себестоимость или минимальная цена сдвинулась больше чем на 30% – помечаем в Марже

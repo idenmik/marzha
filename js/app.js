@@ -94,7 +94,7 @@ function gate() {
   const v = vault.load();
   const guess = /^([\w-]+)\.github\.io$/.exec(location.hostname)?.[1] || '';
   $('#view').innerHTML = v ? V.lock(v.meta) : V.connect(guess);
-  document.title = 'Маржа';
+  document.title = 'Моржа';
 }
 
 // ---------- отрисовка ----------
@@ -110,7 +110,7 @@ function draw({ keep } = {}) {
   const el = $('#view');
   el.innerHTML = page === 'p' ? V.product(S, sku) : page === 'batches' ? V.batches(S) : page === 'a' ? AV.analytics(S, arg, () => V.shop(S)) : page === 'requests' ? V.requests(S) : page === 'settings' ? V.settings(S) : page === 'goods' ? V.products(S) : AV.overview(S, open);
   after(el, sku);
-  document.title = `${page === 'p' ? S.by.get(sku)?.p.name || 'Товар' : TITLES[page] || 'Обзор'} – Маржа`;
+  document.title = `${page === 'p' ? S.by.get(sku)?.p.name || 'Товар' : TITLES[page] || 'Обзор'} – Моржа`;
   for (const a of $$('nav a')) { if (a.getAttribute('href') === `#/${page === 'p' ? 'goods' : TITLES[page] ? page : ''}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); }
   $('#badge').textContent = open || '';
   $('#badge').hidden = !open;

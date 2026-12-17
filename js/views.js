@@ -19,7 +19,7 @@ const SORTS = [['level', 'Сначала важное'], ['sales', 'По про�
 const ru = (a, b) => a.localeCompare(b, 'ru', { sensitivity: 'base' });
 const MODEL = { FBS: 'FBS', FBY: 'FBY', DBS: 'DBS' };
 
-const empty = (title, text, btn = '') => `<div class="empty-box"><h2>${title}</h2><p>${text}</p>${btn}</div>`;
+const empty = (title, text, btn = '') => `<div class="empty-box"><img class="mascot sm" src="icons/morzh.svg" alt="" width="88" height="74"><h2>${title}</h2><p>${text}</p>${btn}</div>`;
 const profitCls = (r) => (!r.c.now ? '' : r.c.now.profit < 0 ? 'bad' : r.c.min != null && r.p.price < r.c.min ? 'warn' : 'good');
 
 // ---------- товары ----------
@@ -100,7 +100,7 @@ export function advBtn(S, { p, a }) {
 // Что ассистент нашёл у продавцов настоящего товара
 function verifiedBox(p) {
   const v = p.verified;
-  if (!v) return p.comp?.market && !p.comp.marketIsUs ? '<p class="note">Цену конкурента из отчёта Маркета ассистент ещё не проверял. Там бывают подделки, поэтому снижать по ней Маржа не советует.</p>' : '';
+  if (!v) return p.comp?.market && !p.comp.marketIsUs ? '<p class="note">Цену конкурента из отчёта Маркета ассистент ещё не проверял. Там бывают подделки, поэтому снижать по ней Моржа не советует.</p>' : '';
   const row = (y) => `<li><span class="dot ${y.verdict === 'оригинал' ? 'good' : y.verdict === 'подделка' ? 'bad' : ''}"></span><span><strong>${esc(y.name || 'продавец')}</strong>${y.price ? ` – ${rub(y.price)}` : ''}${y.years != null ? `, на Маркете ${esc(String(y.years).replace('.', ','))} г.` : ''}${y.stock != null ? `, в наличии ${n0(y.stock)} шт.` : ''}, ${esc(y.verdict)}${y.why ? `<br><span class="quiet">${esc(y.why)}</span>` : ''}${y.link ? ` <a href="${esc(y.link)}" target="_blank" rel="noopener noreferrer">открыть</a>` : ''}</span></li>`;
   return `<section><h2>Конкуренты, проверенные ассистентом</h2><p>${v.price ? `Самая низкая цена настоящего товара – <strong>${rub(v.price)}</strong>${v.seller ? ` у «${esc(v.seller)}»` : ''}.` : 'Других продавцов настоящего товара ассистент не нашёл.'} Проверено ${date(v.checked)}.${v.note ? ` ${esc(v.note)}` : ''}</p><ul class="plain">${v.sellers.map(row).join('')}</ul></section>`;
 }
@@ -276,7 +276,7 @@ function editsBox(S) {
   const log = [...(S.db.editLog || [])].sort((a, b) => ((a.at || '') < (b.at || '') ? 1 : -1)).slice(0, 20);
   if (!log.length) return '';
   const unseen = log.filter((e) => !e.seen).length;
-  return `<section><h2>Правки ассистента</h2><p class="quiet">Ассистент сам меняет себестоимость, закупки и свои значения товара. Маржа применяет правку, когда вы её открываете, и записывает, что было. Не согласны – верните.</p>
+  return `<section><h2>Правки ассистента</h2><p class="quiet">Ассистент сам меняет себестоимость, закупки и свои значения товара. Моржа применяет правку, когда вы её открываете, и записывает, что было. Не согласны – верните.</p>
   ${unseen ? `<p><button class="btn ghost small" data-act="edits-seen">Всё просмотрел</button></p>` : ''}
   <ol class="log edits">${log.map((e) => {
     const big = (e.impact || []).filter((x) => x.big), mins = (e.impact || []).filter((x) => x.sku && x.minBefore && x.minAfter && Math.round(x.minBefore) !== Math.round(x.minAfter));
@@ -352,7 +352,7 @@ export function settings(S) {
 
 // ---------- вход ----------
 export function connect(owner) {
-  return `<div class="gate"><h1>Маржа</h1><p class="lead">Минимальная цена, прибыль и конкуренты по каждому товару на Яндекс Маркете.</p>
+  return `<div class="gate"><img class="mascot" src="icons/morzh.svg" alt="Морж утирает слёзы деньгами" width="160" height="135"><h1>Моржа</h1><p class="lead">Минимальная цена, прибыль и конкуренты по каждому товару на Яндекс Маркете.</p>
   <button class="btn big" data-act="demo">Посмотреть на примере</button>
   <form data-form="connect" autocomplete="off"><h2>Подключить свой магазин</h2>
   <div class="grid">${field('Владелец реп на GitHub', 'owner', owner, '', 'required autocapitalize="off" spellcheck="false"')}${field('Репа с данными', 'data', 'marzha-data', '', 'required autocapitalize="off" spellcheck="false"')}${field('Репа исполнителя', 'exec', 'marzha-exec', '', 'required autocapitalize="off" spellcheck="false"')}
@@ -361,4 +361,4 @@ export function connect(owner) {
   <label class="f"><span>Ваше имя для журнала</span><input name="name" maxlength="40"></label></div>
   <p class="err" role="alert"></p><button class="btn">Подключить</button></form></div>`;
 }
-export const lock = (c) => `<div class="gate"><h1>Маржа</h1><form data-form="unlock" autocomplete="off"><p class="lead">${esc(c.owner)}/${esc(c.data)}</p><label class="f"><span>PIN</span><input name="pin" type="password" inputmode="numeric" required autofocus autocomplete="current-password"></label><p class="err" role="alert"></p><div class="acts"><button class="btn">Открыть</button><button type="button" class="btn ghost" data-act="forget">Забыть токен</button></div></form><button class="btn ghost" data-act="demo">Посмотреть на примере</button></div>`;
+export const lock = (c) => `<div class="gate"><img class="mascot" src="icons/morzh.svg" alt="Морж утирает слёзы деньгами" width="160" height="135"><h1>Моржа</h1><form data-form="unlock" autocomplete="off"><p class="lead">${esc(c.owner)}/${esc(c.data)}</p><label class="f"><span>PIN</span><input name="pin" type="password" inputmode="numeric" required autofocus autocomplete="current-password"></label><p class="err" role="alert"></p><div class="acts"><button class="btn">Открыть</button><button type="button" class="btn ghost" data-act="forget">Забыть токен</button></div></form><button class="btn ghost" data-act="demo">Посмотреть на примере</button></div>`;

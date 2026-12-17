@@ -75,7 +75,7 @@ function todos(S, open) {
   return S.live ? [...A.todo(S.full).filter(order), ...A.todo(S.an, { open, edits }).filter((x) => !order(x))].sort((a, b) => b.level - a.level || b.sum - a.sum) : A.todo(S.full, { open, edits });
 }
 export function overview(S, open) {
-  if (!S.full.rows.length) return `<header class="head"><h1>Обзор</h1></header><div class="empty-box"><h2>Данных пока нет</h2><p>Сборщик ещё не принёс каталог. Запустите сбор на GitHub: репа с данными, вкладка Actions, «Сбор данных Маркета», Run workflow.</p><a class="btn" href="#/settings">Проверить состояние</a></div>`;
+  if (!S.full.rows.length) return `<header class="head"><h1>Обзор</h1></header><div class="empty-box"><img class="mascot sm" src="icons/morzh.svg" alt="" width="88" height="74"><h2>Данных пока нет</h2><p>Сборщик ещё не принёс каталог. Запустите сбор на GitHub: репа с данными, вкладка Actions, «Сбор данных Маркета», Run workflow.</p><a class="btn" href="#/settings">Проверить состояние</a></div>`;
   const [t, was] = pair(S), list = todos(S, open), sum = list.reduce((s, x) => s + x.sum, 0);
   return `<header class="head"><h1>Обзор</h1></header>${ranges(S)}
   ${kpis(S, ['profit', 'rev', 'margin', 'ordered', 'buyout', 'drr'], t, was)}${notes(S, t)}
