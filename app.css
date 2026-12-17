@@ -82,6 +82,8 @@ section > h2, section > .row-h { margin-bottom: 14px; }
 input:not([type=checkbox]), select { width: 100%; height: 40px; padding: 0 11px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); }
 input:hover, select:hover { border-color: var(--soft); }
 input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--pet); margin: 2px 0 0; flex: none; }
+textarea { width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); font: inherit; resize: vertical; } textarea:hover { border-color: var(--soft); }
+.rv-list { list-style: none; padding: 0; margin: 12px 0; display: grid; gap: 12px; max-width: 80ch; } .rv-list li { display: flex; gap: 8px; align-items: flex-start; } .rv-list .f { flex: 1; } .rv-list .x { margin-top: 24px; } .rv h3 { margin-top: 18px; }
 .f { display: block; min-width: 0; } .f > span { display: block; font-size: 14px; margin-bottom: 4px; } .f small { display: block; margin-top: 3px; }
 .sw { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; grid-column: 1 / -1; }
 .sw.stop { padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); } .sw.stop:has(:checked) { background: var(--note-bad); border-color: var(--bad); }

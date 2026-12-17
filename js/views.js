@@ -1,5 +1,5 @@
 // Экраны. Функции только строят разметку из состояния S, ничего не меняют.
-import { batchCost, batchErrors, breakdown, checkChange, minPrice, parseProposal, promoVerdict, rival, step, DEFAULT_SETTINGS, EDIT_NAMES } from './core.js';
+import { batchCost, batchErrors, breakdown, checkChange, minPrice, parseProposal, promoVerdict, reviewTextErrors, rival, step, DEFAULT_SETTINGS, EDIT_NAMES, REVIEW_DRAFTS, REVIEW_MAX } from './core.js';
 import { chart } from './charts.js';
 import { liveBox, payback, productStats, width } from './aviews.js';
 import { catOf } from './analytics.js';
@@ -344,10 +344,33 @@ export function settings(S) {
     <label class="f full"><span>Не трогать эти товары: SKU через запятую</span><input name="blocked" value="${esc((L.blocked || []).join(', '))}"></label>
     <label class="sw"><input type="checkbox" name="allowBelowMin" ${L.allowBelowMin ? 'checked' : ''}><span>Разрешать цену ниже минимальной, например для распродажи</span></label>
     <div class="acts"><button class="btn">Сохранить ограничения</button></div></form></section>
+  ${reviewsBox(S)}
   <section><h2>Данные Маркета</h2><p>${st.updated ? `Обновлены ${when(st.updated)}.` : 'Ещё не собирались.'} ${S.db.meta.business?.name ? `Кабинет «${esc(S.db.meta.business.name)}».` : ''}</p>
     ${S.db.meta.business?.onlyDefaultPrice === false ? '<p class="note">В кабинете включены отдельные цены для магазинов. Инструмент меняет только общую цену: там, где у магазина своя, она не подействует.</p>' : ''}
     <ul class="plain parts">${Object.values(st.parts || {}).map((p) => `<li><span class="dot ${p.error ? 'bad' : 'good'}"></span><span>${esc(p.title)}${p.error ? `<br><small class="bad">${esc(p.error)}. Показываем прежние данные${p.ok ? ` от ${when(p.ok)}` : ''}</small>` : `<small> ${when(p.ok)}${p.note ? `, ${esc(p.note)}` : ''}</small>`}</span></li>`).join('')}</ul></section>
   <section><h2>Вход</h2>${S.demo ? '<p>Вы смотрите демо с выдуманным магазином.</p><button class="btn" data-act="exit">Подключить свой магазин</button>' : `<p>Подключены репы ${esc(S.conn.owner)}/${esc(S.conn.data)} и ${esc(S.conn.exec)}. Токен хранится в этом браузере, зашифрован PIN-кодом.</p><div class="acts"><button class="btn ghost" data-act="lock">Закрыть на PIN</button><button class="btn danger" data-act="forget">Забыть токен на этом устройстве</button></div>`}</section>`;
+}
+
+// ---------- ответы на отзывы 5★ ----------
+// Черновик на экране: то, что сейчас правят, иначе сохранённый черновик, иначе утверждённый набор, иначе варианты разработчика
+export const reviewDraft = (S) => S.rvDraft || S.db.reviews?.cfg.draft?.texts || S.db.reviews?.cfg.active?.texts || REVIEW_DRAFTS;
+const RV = { published: ['good', 'ответили'], skipped: ['', 'пропущен'], error: ['bad', 'не вышло'] };
+export function reviewsBox(S) {
+  const R = S.db.reviews || { cfg: {} }, c = R.cfg, a = c.active, st = R.state, texts = reviewDraft(S);
+  const src = S.rvDraft ? 'Правите сейчас, не сохранено' : c.draft?.texts ? `Черновик${c.draft.by ? ` от ${esc(c.draft.by)}` : ''}, ${when(c.draft.at)}, не утверждён` : a ? 'Утверждённый набор' : 'Варианты от разработчика, не утверждены';
+  const log = [...(R.log || [])].sort((x, y) => (x.at < y.at ? 1 : -1)).slice(0, 10);
+  return `<section id="reviews"><h2>Ответы на отзывы 5★</h2>
+  <p class="quiet">Моржа отвечает только на новые отзывы с оценкой 5 из 5 и только текстами, которые вы утвердили. Варианты идут по кругу, соседние ответы не повторяются. На один отзыв – один ответ. Отзывы ниже пяти и уже опубликованные ответы не трогает.</p>
+  ${c.on ? `<p class="note">Включены с ${when(c.since)}${c.onBy ? `, ${esc(c.onBy)}` : ''}. Отвечаем на отзывы, оставленные после этого.</p>` : '<p>Сейчас выключены.</p>'}
+  ${a ? `<p class="quiet">В работе набор №${a.v}: ${a.texts.length} ${plural(a.texts.length, 'вариант', 'варианта', 'вариантов')}, утвердил ${esc(a.approvedBy || '–')} ${when(a.approvedAt)}.</p>` : '<p class="quiet">Утверждённого набора нет: даже включённые ответы ничего не опубликуют.</p>'}
+  ${st?.error ? `<p class="note bad">Последний запуск ${when(st.at)}: ${esc(st.error)}</p>` : st?.at ? `<p class="quiet">Последний запуск ${when(st.at)}: ${esc(st.note || 'всё в порядке')}.</p>` : ''}
+  <div class="acts">${c.on ? '<button class="btn ghost" data-act="rv-off">Выключить ответы</button>' : `<button class="btn" data-act="rv-on" ${a ? '' : 'disabled'}>Включить ответы</button>`}</div>
+  <form data-form="reviews" class="rv" autocomplete="off"><h3>Варианты ответа</h3><p class="quiet">${src}. До ${REVIEW_MAX} знаков, без ссылок, телефонов и почты: Маркет такие ответы не пропускает.</p>
+  <ol class="rv-list">${texts.map((t, i) => { const e = reviewTextErrors(t); return `<li><label class="f"><span>Вариант ${i + 1}</span><textarea data-rv="${i}" rows="3" maxlength="${REVIEW_MAX}">${esc(t)}</textarea>${e.length ? `<small class="bad">${esc(e.join('; '))}</small>` : ''}</label><button type="button" class="x" data-act="rv-del" data-n="${i}" aria-label="Убрать вариант ${i + 1}">${icon('x')}</button></li>`; }).join('')}</ol>
+  <p class="err" role="alert"></p>
+  <div class="acts"><button class="btn">Утвердить набор</button><button type="button" class="btn ghost" data-act="rv-save">Сохранить черновик</button><button type="button" class="btn ghost" data-act="rv-add">Добавить вариант</button>${S.rvDraft ? '<button type="button" class="btn ghost" data-act="rv-reset">Отменить правки</button>' : ''}</div></form>
+  ${log.length ? `<h3>Последние ответы</h3><ol class="log">${log.map((e) => { const [k, t] = RV[e.result] || ['', e.result]; return `<li><div class="when">${when(e.at)}<small>${e.n ? `вариант ${e.n}${e.v ? `, набор №${e.v}` : ''}` : ''}</small></div><ul><li><span><a href="#/p/${encodeURIComponent(e.sku || '')}">${esc(S.by.get(e.sku)?.p.name || e.sku || 'товар')}</a></span><span class="st"><span class="dot ${k}"></span>${t}</span>${e.why ? `<small>${esc(e.why)}</small>` : ''}</li></ul></li>`; }).join('')}</ol>` : ''}
+  ${S.demo ? '' : '<p class="quiet">Для работы нужен отдельный ключ Маркета с доступом только «Общение с покупателями» (communication): секрет <code>YM_FEEDBACK_KEY</code> в репе исполнителя. С ключом шире Моржа отвечать откажется.</p>'}</section>`;
 }
 
 // ---------- вход ----------
