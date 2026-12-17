@@ -9,7 +9,7 @@ export const listDays = (from, to) => Array.from({ length: Math.max(0, daysBetwe
 // За столько дней почти все заказы успевают доехать или отмениться
 export const RIPE = 21;
 const F = { shows: 0, all: 1, clicks: 2, cart: 3, ordered: 4, orderedSum: 5, delivered: 6, deliveredSum: 7, cancelled: 8, returned: 9 };
-const KEYS = ['shows', 'clicks', 'cart', 'ordered', 'orderedSum', 'cancelled', 'returned', 'got', 'rev', 'fee', 'boost', 'ads', 'loss', 'tax', 'extra', 'cogs', 'profit', 'blind', 'known', 'knownGot', 'knownPromo', 'later', 'laterRev', 'laterProfit', 'guess', 'outDays', 'missed', 'missedProfit'];
+const KEYS = ['shows', 'clicks', 'cart', 'ordered', 'orderedSum', 'cancelled', 'returned', 'got', 'rev', 'fee', 'boost', 'ads', 'loss', 'ship', 'tax', 'extra', 'cogs', 'profit', 'org', 'orgRev', 'blind', 'known', 'knownGot', 'knownPromo', 'later', 'laterRev', 'laterProfit', 'guess', 'outDays', 'missed', 'missedProfit'];
 export const zero = () => Object.fromEntries(KEYS.map((k) => [k, 0]));
 export const add = (t, x) => { for (const k of KEYS) t[k] += x[k]; return t; };
 const div = (a, b) => (b > 0 ? a / b : null);
@@ -28,15 +28,18 @@ export function brandNames(products) {
 export const catOf = (p) => p?.category || NO_CAT;
 
 // ---------- подготовка ----------
-// src: { rows (computeAll), sales, orders, hist, settings, batches, today }
+// src: { rows (computeAll), sales, orders, done, hist, settings, batches, today }
+// orders – заказы по дню оформления (выкуп, ставки, что едет), done – деньги по дню доставки, отмены, возврата.
 export function prepare(src) {
-  const A = { ...src, sales: src.sales || {}, orders: src.orders || {}, hist: src.hist || {}, batches: src.batches || [], cache: new Map(), paces: new Map() };
+  const A = { ...src, sales: src.sales || {}, orders: src.orders || {}, done: src.done || {}, hist: src.hist || {}, batches: src.batches || [], cache: new Map(), paces: new Map() };
   A.yday = addDays(A.today, -1);
   A.by = new Map(A.rows.map((r) => [r.p.sku, r]));
   A.brands = brandNames(A.rows.map((r) => r.p));
   A.first = Object.keys(A.sales).sort()[0] || null;
   A.firstOrders = Object.keys(A.orders).sort()[0] || null;
   A.lastOrders = Object.keys(A.orders).sort().at(-1) || null;
+  // деньги по дню доставки – со дня первого заказа: дни до первой доставки тоже из них, иначе заказ посчитается дважды
+  A.firstDone = Object.keys(A.done).length ? [A.firstOrders, Object.keys(A.done).sort()[0]].filter(Boolean).sort()[0] : null;
   A.weights = Object.fromEntries(A.rows.map(({ p }) => [p.sku, p.dims?.weight || 0]));
   A.costAt = costLine(A);
   A.all = Object.fromEntries(Object.entries(A.sales).map(([d, s]) => [d, Object.values(s).reduce((t, f) => t + f[F.ordered], 0)]));
@@ -85,34 +88,40 @@ export function unitAt(A, sku, price, cost = A.costAt(sku, A.today)) {
 // ---------- день ----------
 export function day(A, d) {
   if (A.cache.has(d)) return A.cache.get(d);
-  const out = new Map(), S = A.sales[d] || {}, O = A.orders[d] || {}, H = A.hist[d] || {};
-  for (const sku of new Set([...Object.keys(S), ...Object.keys(O), ...Object.keys(H)])) {
+  const out = new Map(), S = A.sales[d] || {}, O = A.orders[d] || {}, H = A.hist[d] || {}, D = A.done[d] || {};
+  for (const sku of new Set([...Object.keys(S), ...Object.keys(O), ...Object.keys(H), ...Object.keys(D)])) {
     const t = zero(), f = S[sku], o = O[sku], r = A.by.get(sku), terms = r?.c.terms, cost = A.costAt(sku, d);
     if (f) for (const k of ['shows', 'clicks', 'cart', 'ordered', 'orderedSum', 'cancelled', 'returned']) t[k] = f[F[k]] || 0;
     const tax = terms ? taxShare(terms.usn, terms.vat) : taxShare(A.settings.tax.usn, A.settings.tax.vat);
     const put = (n, rev, x) => {
-      const spent = x.fee + x.boost + x.ads + x.loss + x.tax + x.extra;
+      x.ship ||= 0;
+      const spent = x.fee + x.boost + x.ads + x.loss + x.ship + x.tax + x.extra;
       t.got += n; t.rev += rev;
-      for (const k of ['fee', 'boost', 'ads', 'loss', 'tax', 'extra']) t[k] += x[k];
+      for (const k of ['fee', 'boost', 'ads', 'loss', 'ship', 'tax', 'extra']) t[k] += x[k];
       if (cost > 0) { t.cogs += cost * n; t.known += rev; t.knownGot += n; t.knownPromo += x.boost + x.ads; t.profit += rev - spent - cost * n; return rev - spent - cost * n; }
       t.blind += rev - spent;
       return 0;
     };
     const times = (u, n) => Object.fromEntries(Object.entries(u).map(([k, v]) => [k, v * n]));
-    if (A.firstOrders && d >= A.firstOrders) {
+    const e = D[sku];
+    if (A.firstDone && d >= A.firstDone) {
+      // деньги – в день, когда покупатель получил заказ (или отменил, вернул)
+      if (e) { put(e.got, e.rev, { fee: e.fee, boost: e.boost || e.bid || 0, loss: e.loss, ship: e.ship || 0, ads: (r?.p.fact?.showsRub || 0) * e.got, tax: e.rev * tax, extra: (terms?.extra || 0) * e.got }); t.org += e.org || 0; t.orgRev += e.orgRev || 0; }
+    } else if (A.firstOrders && d >= A.firstOrders) {
       if (o) put(o.got, o.rev, { fee: o.fee, boost: o.boost || o.bid || 0, loss: o.loss, ads: (r?.p.fact?.showsRub || 0) * o.got, tax: o.rev * tax, extra: (terms?.extra || 0) * o.got });
     } else if (f?.[F.delivered] > 0) {
       // заказов с комиссиями за эти дни нет: считаем по нынешним тарифам
       const n = f[F.delivered], rev = f[F.deliveredSum], u = unitAt(A, sku, rev / n, cost);
       if (u) { put(n, rev, times(u, n)); t.guess += rev; }
     }
-    // Часть заказов ещё едет. Берём их из статусов Маркета и добавляем долю, которую обычно выкупают.
-    // Заказов за эти дни ещё не собрали – считаем, что едут все.
+    // Часть заказов ещё едет. Берём их из статусов Маркета с долей, которую обычно выкупают, и показываем отдельно:
+    // в прибыль, выручку и штуки они не входят, пока покупатель их не получил. Заказов за эти дни ещё не собрали – едут все.
     const blank = d > (A.lastOrders || '') && d > addDays(A.today, -RIPE), way = blank ? t.ordered : o?.way || 0;
     if (way > 0) {
       const n = way * A.buyout(sku), price = (blank ? t.orderedSum : o.wayRev) / way, u = n > 0.01 && unitAt(A, sku, price, cost);
-      if (u) { t.later = n; t.laterRev = price * n; t.laterProfit = put(n, price * n, times(u, n)); }
+      if (u) { t.later = n; t.laterRev = price * n; t.laterProfit = u.profit != null ? u.profit * n : 0; }
     }
+
     if (H[sku]?.[4] === 0 && !t.ordered) {
       const w = pace(A, sku);
       t.outDays = 1; t.missed = w;
@@ -204,8 +213,9 @@ export function snapshot(A, skus) {
 const M = (id, g, name, f, up, get, hint, more) => ({ id, g, name, f, up, get, hint, ...more });
 const promo = (t) => t.boost + t.ads;
 export const METRICS = [
-  M('profit', 'Деньги', 'Прибыль', 'rub', 1, (t) => (t.knownGot > 0 || t.profit ? t.profit : null), 'Выручка минус закупка, услуги Маркета, реклама, невыкупы, упаковка и налог. Товары без себестоимости не входят'),
-  M('rev', 'Деньги', 'Выручка', 'rub', 1, (t) => t.rev, 'За полученные заказы, вместе с теми, что ещё доедут'),
+  M('profit', 'Деньги', 'Прибыль', 'rub', 1, (t) => (t.knownGot > 0 || t.profit ? t.profit : null), 'По доставленным: выручка минус закупка, услуги Маркета, реклама, невыкупы, доставка DBS, упаковка и налог. Считается в день доставки, едущие заказы не входят. Товары без себестоимости не входят'),
+  M('rev', 'Деньги', 'Выручка', 'rub', 1, (t) => t.rev, 'За доставленные заказы, вместе с баллами Маркета, в день доставки'),
+  M('laterProfit', 'Деньги', 'Прибыль в пути', 'rub', 1, (t) => t.laterProfit, 'Оценка: сколько принесут заказы, которые ещё едут, если их выкупят как обычно. В «Прибыль» не входит'),
   M('margin', 'Деньги', 'Маржа', 'pct', 1, (t) => pc(t.profit, t.known), 'Прибыль к выручке'),
   M('roi', 'Деньги', 'Отдача закупки', 'pct', 1, (t) => pc(t.profit, t.cogs), 'Прибыль на рубль, вложенный в проданный товар'),
   M('unit', 'Деньги', 'Прибыль со штуки', 'rub', 1, (t) => div(t.profit, t.knownGot), 'Прибыль на полученную штуку'),
@@ -213,12 +223,14 @@ export const METRICS = [
   M('fee', 'Деньги', 'Услуги Маркета', 'rub', 0, (t) => t.fee, 'Размещение, доставка, приём платежа'),
   M('feePct', 'Деньги', 'Услуги, % выручки', 'pct', -1, (t) => pc(t.fee, t.rev), ''),
   M('loss', 'Деньги', 'Потери на невыкупах', 'rub', -1, (t) => t.loss, 'Что Маркет списал за отмены и возвраты'),
+  M('ship', 'Деньги', 'Доставка DBS', 'rub', 0, (t) => t.ship, 'Что заплатили СДЭК по актам. Нет акта за месяц – ноль'),
   M('tax', 'Деньги', 'Налог', 'rub', 0, (t) => t.tax, ''),
   M('ordered', 'Продажи', 'Заказали, шт.', 'n', 1, (t) => t.ordered, ''),
   M('orderedSum', 'Продажи', 'Заказали на', 'rub', 1, (t) => t.orderedSum, ''),
-  M('got', 'Продажи', 'Купили, шт.', 'n', 1, (t) => t.got, 'Полученные, вместе с теми, что ещё доедут'),
+  M('got', 'Продажи', 'Доставили, шт.', 'n', 1, (t) => t.got, 'Покупатель получил, в день доставки'),
+  M('later', 'Продажи', 'Едет, шт.', 'n1', 0, (t) => t.later, 'Заказы в пути с поправкой на обычный выкуп. В «Доставили» не входят'),
   M('avg', 'Продажи', 'Средняя цена', 'rub', 0, (t) => div(t.orderedSum, t.ordered), 'Сумма заказов на штуку'),
-  M('buyout', 'Продажи', 'Выкуп', 'pct', 1, (t) => (t.ordered > 0 ? Math.min(100, pc(t.got, t.ordered)) : null), 'Какую часть заказанного забирают'),
+  M('buyout', 'Продажи', 'Выкуп', 'pct', 1, (t) => (t.ordered > 0 ? Math.min(100, pc(t.got, t.ordered)) : null), 'Доставили к заказанному за тот же период, примерно: часть заказов доезжает позже'),
   M('lost', 'Продажи', 'Отменили и вернули, шт.', 'n', -1, (t) => t.cancelled + t.returned, ''),
   M('shows', 'Воронка', 'Показы', 'n', 1, (t) => t.shows, ''),
   M('clicks', 'Воронка', 'Клики', 'n', 1, (t) => t.clicks, ''),
@@ -231,6 +243,10 @@ export const METRICS = [
   M('boost', 'Реклама', 'Буст продаж', 'rub', 0, (t) => t.boost, ''),
   M('ads', 'Реклама', 'Буст показов', 'rub', 0, (t) => t.ads, 'По расходу на штуку за последние 30 дней'),
   M('drr', 'Реклама', 'Реклама, % выручки', 'pct', -1, (t) => pc(promo(t), t.rev), ''),
+  M('org', 'Реклама', 'Органика, шт.', 'n', 1, (t) => t.org, 'Доставлено без списания за буст продаж'),
+  M('orgShare', 'Реклама', 'Органика, % штук', 'pct', 1, (t) => pc(t.org, t.got), 'Доля доставленных штук без буста продаж'),
+  M('orgRev', 'Реклама', 'Органика, выручка', 'rub', 1, (t) => t.orgRev, 'Выручка доставленного без буста продаж'),
+  M('orgRevShare', 'Реклама', 'Органика, % выручки', 'pct', 1, (t) => pc(t.orgRev, t.rev), ''),
   M('eat', 'Реклама', 'Реклама, % прибыли до неё', 'pct', -1, (t) => pc(t.knownPromo, t.profit + t.knownPromo), 'Больше 100 – реклама съела всю прибыль'),
   M('outDays', 'Запасы', 'Дней без товара', 'n', -1, (t) => t.outDays, 'Считается с первого дня сбора', { goods: true }),
   M('missedProfit', 'Запасы', 'Потеряли без товара', 'rub', -1, (t) => t.missedProfit, 'Обычный спрос за дни без товара, умноженный на прибыль со штуки'),
@@ -270,6 +286,25 @@ export function table(A, range, view) {
     return x == null ? (y == null ? 0 : 1) : y == null ? -1 : (x - y) * dir;
   });
   return { rows, sum };
+}
+
+// ---------- модели работы ----------
+// FBS, DBS и Экспресс берут разные услуги. Деньги по доставленным, из заказов по дню доставки.
+export const MODELS = { FBS: 'FBS', DBS: 'DBS', EXPRESS: 'Экспресс', FBY: 'FBY', '?': 'Модель не известна' };
+export function byModel(A, { from, to }) {
+  const out = new Map();
+  for (const d of listDays(from, to)) for (const [sku, e] of Object.entries(A.done[d] || {})) {
+    const r = A.by.get(sku), terms = r?.c.terms, cost = A.costAt(sku, d), tax = terms ? taxShare(terms.usn, terms.vat) : taxShare(A.settings.tax.usn, A.settings.tax.vat);
+    for (const [m, b] of Object.entries(e.by || {})) {
+      const t = out.get(m) || out.set(m, { got: 0, rev: 0, fee: 0, boost: 0, loss: 0, ship: 0, ads: 0, tax: 0, extra: 0, cogs: 0, profit: 0, known: 0, blind: 0, org: 0 }).get(m);
+      const x = { fee: b.fee, boost: b.boost, loss: b.loss, ship: b.ship, ads: (r?.p.fact?.showsRub || 0) * b.got, tax: b.rev * tax, extra: (terms?.extra || 0) * b.got };
+      t.got += b.got; t.rev += b.rev; t.org += b.org || 0;
+      for (const k of Object.keys(x)) t[k] += x[k];
+      const left = b.rev - Object.values(x).reduce((s, v) => s + v, 0);
+      if (cost > 0) { t.cogs += cost * b.got; t.profit += left - cost * b.got; t.known += b.rev; } else t.blind += left;
+    }
+  }
+  return [...out].map(([m, t]) => ({ m, name: MODELS[m] || m, ...t, margin: pc(t.profit, t.known), feePct: pc(t.fee, t.rev) })).sort((a, b) => b.rev - a.rev);
 }
 
 // ---------- ABC ----------
@@ -317,7 +352,7 @@ export function paybacks(A) {
     const q = list.filter((x) => x.at <= A.today).map((x) => ({ x, i: x.c.items.find((i) => i.sku === sku) })).filter((y) => y.i).map((y) => ({ id: y.x.b.id, at: y.x.at, qty: y.i.qty, rem: y.i.qty }));
     let n = 0, net = 0;
     const sold = [];
-    for (const d of range) { const t = day(A, d).get(sku); if (!t?.got) continue; const m = t.rev - t.fee - t.boost - t.ads - t.loss - t.tax - t.extra; sold.push([d, t.got, m / t.got]); n += t.got; net += m; }
+    for (const d of range) { const t = day(A, d).get(sku); if (!t?.got) continue; const m = t.rev - t.fee - t.boost - t.ads - t.loss - t.ship - t.tax - t.extra; sold.push([d, t.got, m / t.got]); n += t.got; net += m; }
     const now = unitAt(A, sku, A.by.get(sku)?.p.price), avg = n > 0 ? net / n : now?.net ?? 0;
     const stock = A.by.get(sku)?.p.stock || 0, fresh = q.filter((y) => y.at >= start).reduce((s, y) => s + y.qty, 0);
     let pool = Math.max(0, stock + n - fresh);
@@ -401,7 +436,7 @@ export const MOVES = { better: ['Прибыль выросла', 'good'], worse:
 
 // ---------- что сделать ----------
 // sum – сколько рублей в месяц стоит вопрос, по нему и порядок
-export function todo(A, { open = 0 } = {}) {
+export function todo(A, { open = 0, edits = null } = {}) {
   const R = period('30', A.today), g = group(A, 'sku', R), out = [], S = supply(A);
   const put = (id, level, skus, title, text, sum, href) => { if (skus.length || id === 'ask') out.push({ id, level, n: skus.length, skus, title, text, sum: sum || 0, href }); };
   const list = (f) => A.rows.filter(f).map((r) => r.p.sku), got = (s) => g.get(s)?.got || 0, sumOf = (a, f) => a.reduce((s, x) => s + f(x), 0);
@@ -418,6 +453,7 @@ export function todo(A, { open = 0 } = {}) {
   const q = list((r) => r.p.quarantine);
   put('quarantine', 3, q, 'Цена в карантине', 'Товар скрыт, подтвердите цену в кабинете Маркета', 0, '#/goods');
   if (open) out.push({ id: 'ask', level: 2, n: open, skus: [], title: 'Ассистент предложил цены', text: 'Посмотрите и решите', sum: 0, href: '#/requests' });
+  if (edits?.n) out.push({ id: 'edits', level: edits.big ? 3 : 1, n: edits.n, skus: [], title: edits.big ? 'Ассистент сильно поменял себестоимость' : 'Ассистент поменял данные', text: edits.big ? 'Проверьте и, если не согласны, верните' : 'Себестоимость, закупки или свои значения товара', sum: 0, href: '#/requests' });
   const up = list((r) => r.a.level === 2 && r.a.action === 'raise');
   put('up', 2, up, 'Можно поднять цену', 'Вы останетесь не дороже конкурентов', sumOf(up, (s) => { const { c, a } = A.by.get(s); const u = unitAt(A, s, a.price); return Math.max(0, (u?.profit || 0) - c.now.profit) * got(s); }), '#/goods/do');
   const dead = S.filter((x) => x.state === 'dead' && x.frozen > 0);
@@ -436,7 +472,7 @@ const head = (m) => (/%|шт\.|дней|₽/.test(m.name) ? m.name : m.name + un
 
 export function aiAnalytics(A, now) {
   const pack = (t) => Object.fromEntries(METRICS.filter((m) => !m.goods).map((m) => [head(m), round(m.get(t), m.f)]));
-  const per = (id) => { const R = period(id, A.today), t = total(A, R); return { 'с': R.from, 'по': R.to, 'данные_полные': !!A.first && A.first <= R.from, 'итоги': pack(t), 'из_них_ещё_в_пути': { 'штук': Math.round(t.later), 'выручка': Math.round(t.laterRev), 'прибыль': Math.round(t.laterProfit) }, 'прошлый_такой_же_период': canCompare(A, R) ? pack(total(A, R.prev)) : null }; };
+  const per = (id) => { const R = period(id, A.today), t = total(A, R); return { 'с': R.from, 'по': R.to, 'данные_полные': !!A.first && A.first <= R.from, 'итоги': pack(t), 'в_пути_в_итоги_не_входит': { 'штук': round(t.later, 'n1'), 'выручка': Math.round(t.laterRev), 'прибыль_оценка': Math.round(t.laterProfit) }, 'по_моделям_работы': byModel(A, R).map((x) => ({ 'модель': x.name, 'доставлено_шт': x.got, 'выручка': Math.round(x.rev), 'услуги_маркета': Math.round(x.fee), 'услуги_процент_выручки': round(x.feePct, 'pct'), 'буст_продаж': Math.round(x.boost), 'буст_показов': Math.round(x.ads), 'невыкупы': Math.round(x.loss), 'доставка_DBS_по_актам': Math.round(x.ship), 'налог': Math.round(x.tax), 'упаковка': Math.round(x.extra), 'закупка': Math.round(x.cogs), 'прибыль': Math.round(x.profit), 'маржа_процент': round(x.margin, 'pct'), 'выручка_без_себестоимости': Math.round(x.blind > 0 || x.blind < 0 ? x.rev - x.known : 0), 'органика_шт': x.got ? x.org : null })), 'прошлый_такой_же_период': canCompare(A, R) ? pack(total(A, R.prev)) : null }; };
   const R30 = period('30', A.today), abcs = abc(A, R30), m30 = METRICS;
   const goods = table(A, R30, { by: 'sku', sort: 'profit', conds: [] });
   const st = new Map(supply(A).map((x) => [x.sku, x])), ad = new Map(adsList(A, R30).map((x) => [x.sku, x])), weak = new Map(weakSpots(A, R30).map((x) => [x.sku, x]));
@@ -444,7 +480,7 @@ export function aiAnalytics(A, now) {
   const days = A.first ? [...group(A, 'day', { from: first, to: A.yday })] : [];
   return {
     overview: {
-      'обновлено': now, 'история_продаж_с': A.first, 'история_цен_и_остатков_с': Object.keys(A.hist).sort()[0] || null,
+      'обновлено': now, 'история_продаж_с': A.first, 'деньги_по_дню_доставки_с': A.firstDone, 'история_цен_и_остатков_с': Object.keys(A.hist).sort()[0] || null,
       'периоды': { '7_дней': per('7'), '30_дней': per('30'), '90_дней': per('90') },
       'что_сделать': todo(A).map((x) => ({ 'вопрос': x.title, 'что_делать': x.text, 'цена_вопроса_руб_в_месяц': Math.round(x.sum) || null, sku: x.skus.slice(0, 50), 'всего_товаров': x.n })),
       ...Object.fromEntries([['бренды_30_дней', 'brand', 'бренд'], ['категории_30_дней', 'category', 'категория']].map(([k, by, n]) => [k, table(A, R30, { by, sort: 'profit', conds: [] }).rows.map((r) => ({ [n]: r.name, 'товаров': r.t.s.n, ...Object.fromEntries(['profit', 'rev', 'margin', 'roi', 'ordered', 'buyout', 'drr', 'frozen'].map((id) => [head(metric(id)), round(metric(id).get(r.t), metric(id).f)])) }))])),
@@ -455,6 +491,6 @@ export function aiAnalytics(A, now) {
       ['sku', 'Название', 'Бренд', 'Категория', 'Класс ABC', ...m30.map(head), 'Прибыль за прошлые 30 дней, руб', 'Заказали за прошлые 30 дней, шт.', 'Запас', 'Едет, шт.', 'Заказать до', 'Сколько заказать, шт.', 'Реклама: вывод', 'Слабое место воронки'],
       ...goods.rows.map((r) => { const s = st.get(r.key); return [r.key, r.name, A.brands.get(r.key), A.by.get(r.key)?.p.category || '', abcs.get(r.key) || '', ...m30.map((m) => round(m.get(r.t), m.f)), r.was ? round(metric('profit').get(r.was)) : null, r.was?.ordered ?? null, s ? STOCK[s.state][0] : '', s?.coming || 0, s?.orderBy || '', s?.need || 0, ad.has(r.key) ? ADS[ad.get(r.key).state][0] : '', weak.get(r.key)?.title || '']; }),
     ]),
-    days: csv([['День', ...time.map(head), 'Из прибыли ещё в пути, руб'], ...days.map(([d, t]) => [d, ...time.map((m) => round(m.get(t), m.f)), Math.round(t.laterProfit)])]),
+    days: csv([['День', ...time.map(head)], ...days.map(([d, t]) => [d, ...time.map((m) => round(m.get(t), m.f))])]),
   };
 }

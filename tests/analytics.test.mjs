@@ -10,16 +10,17 @@ const near = (a, b, e = 0.01) => assert.ok(Math.abs(a - b) <= e, `${a} вмес�
 const f = (q, price, o = {}) => [o.shows ?? 1000, 0, o.clicks ?? 50, o.cart ?? 20, q, q * price, q, q * price, 0, 0];
 const ord = (got, rev, o = {}) => ({ got, rev, fee: 0, boost: 0, loss: 0, bid: 0, bidRev: 0, way: 0, wayRev: 0, ...o });
 
-function make({ products, days = 100, cost = 400, sale, order, hist, batches = [], settings = {} }) {
+function make({ products, days = 100, cost = 400, sale, order, done, hist, batches = [], settings = {} }) {
   const s = { ...DEFAULT_SETTINGS, ...settings, sku: Object.fromEntries(products.filter((p) => p.cost !== null && !batches.length).map((p) => [p.sku, { cost: p.cost ?? cost }])) };
   const ps = products.map((p) => ({ name: p.sku, price: 1000, stock: 100, category: 'К', fees, fact: {}, ...p }));
-  const sales = {}, orders = {}, h = {};
+  const sales = {}, orders = {}, h = {}, dn = {};
   for (let n = days; n >= 1; n--) for (const p of ps) {
     const x = sale(p.sku, n); if (x) (sales[D(n)] ||= {})[p.sku] = x;
     const y = order ? order(p.sku, n) : x && x[4] ? ord(x[4], x[5], { fee: x[5] * 0.2 + 50 * x[4] }) : null; if (y) (orders[D(n)] ||= {})[p.sku] = y;
     const z = hist?.(p.sku, n); if (z) (h[D(n)] ||= {})[p.sku] = z;
+    const e = done?.(p.sku, n); if (e) (dn[D(n)] ||= {})[p.sku] = e;
   }
-  return A.prepare({ rows: computeAll(ps, { settings: s, batches }), sales, orders, hist: h, settings: s, batches, today: T });
+  return A.prepare({ rows: computeAll(ps, { settings: s, batches }), sales, orders, done: done ? dn : undefined, hist: h, settings: s, batches, today: T });
 }
 
 test('прибыль дня собирается из фактических списаний', () => {
@@ -34,7 +35,7 @@ test('прибыль дня собирается из фактических с�
 test('выручка всегда раскладывается без остатка, в том числе с товаром без себестоимости', () => {
   const a = make({ products: [{ sku: 'x', fact: { showsRub: 7, lossRub: 3, boostPct: 4 } }, { sku: 'y', cost: null }], sale: (s, n) => f(2 + (n % 3), 1000), order: (s, n) => (n > 8 ? ord(2, 2000, { fee: 480, loss: 11 }) : ord(0, 0, { way: 2, wayRev: 2000 })) });
   const t = A.total(a, A.period('30', T));
-  near(t.rev - t.fee - t.boost - t.ads - t.loss - t.tax - t.extra - t.cogs, t.profit + t.blind, 0.001);
+  near(t.rev - t.fee - t.boost - t.ads - t.loss - t.ship - t.tax - t.extra - t.cogs, t.profit + t.blind, 0.001);
   assert.ok(t.blind > 0 && t.later > 0);
   near(t.known + [...A.group(a, 'sku', A.period('30', T))].find(([k]) => k === 'y')[1].rev, t.rev, 0.001);
 });
@@ -44,7 +45,7 @@ test('заказы, которых сборщик ещё не видел, счи
   const a = make({ products: [{ sku: 'x' }], sale: () => f(10, 1000), order: (s, n) => (n > 1 ? ord(8, 8000, { fee: 2000 }) : null) });
   near(a.buyout('x'), 0.8);
   const t = A.day(a, D(1)).get('x');
-  near(t.later, 8); near(t.got, 8);
+  near(t.later, 8); near(t.got, 0, 0); near(t.profit, 0, 0);
   near(t.laterProfit, 8 * (1000 - 200 - 50 - 60 - 400));
   near(A.day(a, D(30)).get('x').later, 0);
 });
@@ -53,11 +54,26 @@ test('едущие берутся из статусов, отменённые в
   // 5 дней назад: из 10 заказанных 3 получили, 2 отменили, 5 едут по 1000 ₽
   const a = make({ products: [{ sku: 'x' }], sale: () => f(10, 1000), order: (s, n) => (n === 5 ? ord(3, 3000, { fee: 750, way: 5, wayRev: 5000 }) : ord(8, 8000, { fee: 2000 })) });
   const t = A.day(a, D(5)).get('x');
-  near(t.later, 5 * 0.8); near(t.got, 7); near(t.laterRev, 4000); near(t.laterProfit, 4 * 290); near(t.profit, 7 * 290);
+  near(t.later, 5 * 0.8); near(t.got, 3); near(t.laterRev, 4000); near(t.laterProfit, 4 * 290); near(t.profit, 3 * 290);
   near(A.day(a, D(6)).get('x').later, 0, 0);
   // за день, где всё отменили, прогноза нет
   const z = make({ products: [{ sku: 'x' }], sale: () => f(10, 1000), order: (s, n) => (n === 5 ? ord(0, 0) : ord(8, 8000, { fee: 2000 })) });
   near(A.day(z, D(5)).get('x').got, 0);
+});
+
+test('деньги по дню доставки: едущие не входят, доставка DBS и органика считаются, модели работы отдельно', () => {
+  const ev = (got, rev, o = {}) => ({ got, rev, fee: 0, boost: 0, loss: 0, ship: 0, bid: 0, bidRev: 0, org: 0, orgRev: 0, ...o });
+  // заказали 30 дней назад, доставили 27 дней назад: в день оформления денег нет, в день доставки – есть
+  const a = make({ products: [{ sku: 'x' }], sale: (s, n) => (n === 30 ? f(3, 1000) : null), order: (s, n) => (n === 30 ? ord(3, 3000, { fee: 750 }) : null),
+    done: (s, n) => (n === 27 ? { ...ev(3, 3000, { fee: 750, boost: 100, ship: 200, org: 1, orgRev: 1000 }), by: { FBS: { got: 2, rev: 2000, fee: 500, boost: 100, loss: 0, ship: 0, org: 0 }, DBS: { got: 1, rev: 1000, fee: 250, boost: 0, loss: 0, ship: 200, org: 1 } } } : null) });
+  near(A.day(a, D(30)).get('x').got, 0, 0);
+  const t = A.day(a, D(27)).get('x');
+  // 3000 − 750 − 100 − 200 − УСН 180 − закупка 1200
+  near(t.got, 3); near(t.ship, 200); near(t.profit, 570); near(t.org, 1); near(A.metric('orgShare').get(t), 100 / 3);
+  const m = Object.fromEntries(A.byModel(a, A.period('30', T)).map((x) => [x.m, x]));
+  // FBS: 2000 − 500 − 100 − 120 − 800 = 480; DBS: 1000 − 250 − 200 − 60 − 400 = 90
+  near(m.FBS.profit, 480); near(m.DBS.profit, 90); near(m.DBS.margin, 9); assert.equal(m.DBS.name, 'DBS');
+  near(m.FBS.profit + m.DBS.profit, t.profit);
 });
 
 test('группировки сходятся между собой', () => {
