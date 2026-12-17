@@ -42,11 +42,12 @@ export class Live {
     const D = (p) => this.data.getJSON(p).then((r) => r?.data ?? null);
     const E = (p) => this.exec.getJSON(p).then((r) => r?.data ?? null);
     this.months = new Set(lastMonths(4));
-    const [cat, status, shop, h, settings, batches, limits, decisions, state, journal, plist, rlist, elist, elog] = await Promise.all([
+    const [cat, status, shop, h, settings, batches, limits, decisions, state, journal, plist, rlist, elist, elog, rcfg, rstate, rlog] = await Promise.all([
       D('market/products.json'), D('status.json'), D('market/shop.json'), this.days([...this.months]),
       E('settings.json'), E('batches.json'), E('limits.json'), E('decisions.json'), E('state.json'),
       Promise.all(lastMonths(3).map((m) => E(`journal/${m}.json`))), this.data.list('proposals'), this.data.list('research').catch(() => []),
       this.data.list('edits').catch(() => []), E('edits.json'),
+      E('reviews.json'), E('replies/state.json'), Promise.all(lastMonths(2).map((m) => E(`replies/${m}.json`))),
     ]);
     // правки ассистента: читаем только те, которых ещё нет в журнале (имя файла = id правки)
     const known = new Set((elog?.edits || []).map((e) => e.id));
@@ -65,6 +66,7 @@ export class Live {
       products: freshPrices(cat?.products || [], entries, status?.parts?.catalog?.ok), meta: cat?.meta || {}, status: status || {}, shop: shop || {}, ...h, proposals,
       settings: { ...DEFAULT_SETTINGS, ...settings }, batches: batches?.batches || [], limits: { ...DEFAULT_LIMITS, ...limits },
       decisions: decisions?.decisions || {}, state, journal: entries, edits, editLog: elog?.edits || [],
+      reviews: { cfg: rcfg || {}, state: rstate, log: rlog.flatMap((j) => j?.entries || []) },
     };
   }
 
@@ -114,6 +116,8 @@ export class Live {
   saveSettings(fn) { return this.owner('settings.json', (s) => fn({ ...DEFAULT_SETTINGS, ...s }), {}, 'Настройки расчёта'); }
   saveLimits(fn) { return this.owner('limits.json', (s) => fn({ ...DEFAULT_LIMITS, ...s }), {}, 'Лимиты смены цен'); }
   async saveBatches(fn) { return (await this.owner('batches.json', (s) => ({ batches: fn(s.batches || []) }), { batches: [] }, 'Закупки')).batches; }
+  // Ответы на отзывы: только у исполнителя, ассистенту копия не нужна
+  async saveReviews(fn) { return (await this.exec.mutateJSON('reviews.json', fn, 'Ответы на отзывы', {})).data; }
   async decide(id, d) { return (await this.owner('decisions.json', (s) => ({ decisions: { ...s.decisions, [id]: d } }), { decisions: {} }, 'Решение по заявке')).decisions; }
 
   async approve({ items, kind = 'change', proposal = null }) {

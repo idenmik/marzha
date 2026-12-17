@@ -1,5 +1,5 @@
 // Экраны. Функции только строят разметку из состояния S, ничего не меняют.
-import { batchCost, batchErrors, breakdown, checkChange, minPrice, parseProposal, promoVerdict, rival, step, DEFAULT_SETTINGS, EDIT_NAMES } from './core.js';
+import { batchCost, batchErrors, breakdown, checkChange, minPrice, parseProposal, promoVerdict, reviewTextErrors, rival, step, DEFAULT_SETTINGS, EDIT_NAMES, REVIEW_DRAFTS, REVIEW_MAX } from './core.js';
 import { chart } from './charts.js';
 import { liveBox, payback, productStats, width } from './aviews.js';
 import { catOf } from './analytics.js';
@@ -19,7 +19,7 @@ const SORTS = [['level', 'Сначала важное'], ['sales', 'По про�
 const ru = (a, b) => a.localeCompare(b, 'ru', { sensitivity: 'base' });
 const MODEL = { FBS: 'FBS', FBY: 'FBY', DBS: 'DBS' };
 
-const empty = (title, text, btn = '') => `<div class="empty-box"><h2>${title}</h2><p>${text}</p>${btn}</div>`;
+const empty = (title, text, btn = '') => `<div class="empty-box"><img class="mascot sm" src="icons/morzh.svg" alt="" width="88" height="74"><h2>${title}</h2><p>${text}</p>${btn}</div>`;
 const profitCls = (r) => (!r.c.now ? '' : r.c.now.profit < 0 ? 'bad' : r.c.min != null && r.p.price < r.c.min ? 'warn' : 'good');
 
 // ---------- товары ----------
@@ -100,7 +100,7 @@ export function advBtn(S, { p, a }) {
 // Что ассистент нашёл у продавцов настоящего товара
 function verifiedBox(p) {
   const v = p.verified;
-  if (!v) return p.comp?.market && !p.comp.marketIsUs ? '<p class="note">Цену конкурента из отчёта Маркета ассистент ещё не проверял. Там бывают подделки, поэтому снижать по ней Маржа не советует.</p>' : '';
+  if (!v) return p.comp?.market && !p.comp.marketIsUs ? '<p class="note">Цену конкурента из отчёта Маркета ассистент ещё не проверял. Там бывают подделки, поэтому снижать по ней Моржа не советует.</p>' : '';
   const row = (y) => `<li><span class="dot ${y.verdict === 'оригинал' ? 'good' : y.verdict === 'подделка' ? 'bad' : ''}"></span><span><strong>${esc(y.name || 'продавец')}</strong>${y.price ? ` – ${rub(y.price)}` : ''}${y.years != null ? `, на Маркете ${esc(String(y.years).replace('.', ','))} г.` : ''}${y.stock != null ? `, в наличии ${n0(y.stock)} шт.` : ''}, ${esc(y.verdict)}${y.why ? `<br><span class="quiet">${esc(y.why)}</span>` : ''}${y.link ? ` <a href="${esc(y.link)}" target="_blank" rel="noopener noreferrer">открыть</a>` : ''}</span></li>`;
   return `<section><h2>Конкуренты, проверенные ассистентом</h2><p>${v.price ? `Самая низкая цена настоящего товара – <strong>${rub(v.price)}</strong>${v.seller ? ` у «${esc(v.seller)}»` : ''}.` : 'Других продавцов настоящего товара ассистент не нашёл.'} Проверено ${date(v.checked)}.${v.note ? ` ${esc(v.note)}` : ''}</p><ul class="plain">${v.sellers.map(row).join('')}</ul></section>`;
 }
@@ -276,7 +276,7 @@ function editsBox(S) {
   const log = [...(S.db.editLog || [])].sort((a, b) => ((a.at || '') < (b.at || '') ? 1 : -1)).slice(0, 20);
   if (!log.length) return '';
   const unseen = log.filter((e) => !e.seen).length;
-  return `<section><h2>Правки ассистента</h2><p class="quiet">Ассистент сам меняет себестоимость, закупки и свои значения товара. Маржа применяет правку, когда вы её открываете, и записывает, что было. Не согласны – верните.</p>
+  return `<section><h2>Правки ассистента</h2><p class="quiet">Ассистент сам меняет себестоимость, закупки и свои значения товара. Моржа применяет правку, когда вы её открываете, и записывает, что было. Не согласны – верните.</p>
   ${unseen ? `<p><button class="btn ghost small" data-act="edits-seen">Всё просмотрел</button></p>` : ''}
   <ol class="log edits">${log.map((e) => {
     const big = (e.impact || []).filter((x) => x.big), mins = (e.impact || []).filter((x) => x.sku && x.minBefore && x.minAfter && Math.round(x.minBefore) !== Math.round(x.minAfter));
@@ -344,15 +344,38 @@ export function settings(S) {
     <label class="f full"><span>Не трогать эти товары: SKU через запятую</span><input name="blocked" value="${esc((L.blocked || []).join(', '))}"></label>
     <label class="sw"><input type="checkbox" name="allowBelowMin" ${L.allowBelowMin ? 'checked' : ''}><span>Разрешать цену ниже минимальной, например для распродажи</span></label>
     <div class="acts"><button class="btn">Сохранить ограничения</button></div></form></section>
+  ${reviewsBox(S)}
   <section><h2>Данные Маркета</h2><p>${st.updated ? `Обновлены ${when(st.updated)}.` : 'Ещё не собирались.'} ${S.db.meta.business?.name ? `Кабинет «${esc(S.db.meta.business.name)}».` : ''}</p>
     ${S.db.meta.business?.onlyDefaultPrice === false ? '<p class="note">В кабинете включены отдельные цены для магазинов. Инструмент меняет только общую цену: там, где у магазина своя, она не подействует.</p>' : ''}
     <ul class="plain parts">${Object.values(st.parts || {}).map((p) => `<li><span class="dot ${p.error ? 'bad' : 'good'}"></span><span>${esc(p.title)}${p.error ? `<br><small class="bad">${esc(p.error)}. Показываем прежние данные${p.ok ? ` от ${when(p.ok)}` : ''}</small>` : `<small> ${when(p.ok)}${p.note ? `, ${esc(p.note)}` : ''}</small>`}</span></li>`).join('')}</ul></section>
   <section><h2>Вход</h2>${S.demo ? '<p>Вы смотрите демо с выдуманным магазином.</p><button class="btn" data-act="exit">Подключить свой магазин</button>' : `<p>Подключены репы ${esc(S.conn.owner)}/${esc(S.conn.data)} и ${esc(S.conn.exec)}. Токен хранится в этом браузере, зашифрован PIN-кодом.</p><div class="acts"><button class="btn ghost" data-act="lock">Закрыть на PIN</button><button class="btn danger" data-act="forget">Забыть токен на этом устройстве</button></div>`}</section>`;
 }
 
+// ---------- ответы на отзывы 5★ ----------
+// Черновик на экране: то, что сейчас правят, иначе сохранённый черновик, иначе утверждённый набор, иначе варианты разработчика
+export const reviewDraft = (S) => S.rvDraft || S.db.reviews?.cfg.draft?.texts || S.db.reviews?.cfg.active?.texts || REVIEW_DRAFTS;
+const RV = { published: ['good', 'ответили'], skipped: ['', 'пропущен'], error: ['bad', 'не вышло'] };
+export function reviewsBox(S) {
+  const R = S.db.reviews || { cfg: {} }, c = R.cfg, a = c.active, st = R.state, texts = reviewDraft(S);
+  const src = S.rvDraft ? 'Правите сейчас, не сохранено' : c.draft?.texts ? `Черновик${c.draft.by ? ` от ${esc(c.draft.by)}` : ''}, ${when(c.draft.at)}, не утверждён` : a ? 'Утверждённый набор' : 'Варианты от разработчика, не утверждены';
+  const log = [...(R.log || [])].sort((x, y) => (x.at < y.at ? 1 : -1)).slice(0, 10);
+  return `<section id="reviews"><h2>Ответы на отзывы 5★</h2>
+  <p class="quiet">Моржа отвечает только на новые отзывы с оценкой 5 из 5 и только текстами, которые вы утвердили. Варианты идут по кругу, соседние ответы не повторяются. На один отзыв – один ответ. Отзывы ниже пяти и уже опубликованные ответы не трогает.</p>
+  ${c.on ? `<p class="note">Включены с ${when(c.since)}${c.onBy ? `, ${esc(c.onBy)}` : ''}. Отвечаем на отзывы, оставленные после этого.</p>` : '<p>Сейчас выключены.</p>'}
+  ${a ? `<p class="quiet">В работе набор №${a.v}: ${a.texts.length} ${plural(a.texts.length, 'вариант', 'варианта', 'вариантов')}, утвердил ${esc(a.approvedBy || '–')} ${when(a.approvedAt)}.</p>` : '<p class="quiet">Утверждённого набора нет: даже включённые ответы ничего не опубликуют.</p>'}
+  ${st?.error ? `<p class="note bad">Последний запуск ${when(st.at)}: ${esc(st.error)}</p>` : st?.at ? `<p class="quiet">Последний запуск ${when(st.at)}: ${esc(st.note || 'всё в порядке')}.</p>` : ''}
+  <div class="acts">${c.on ? '<button class="btn ghost" data-act="rv-off">Выключить ответы</button>' : `<button class="btn" data-act="rv-on" ${a ? '' : 'disabled'}>Включить ответы</button>`}</div>
+  <form data-form="reviews" class="rv" autocomplete="off"><h3>Варианты ответа</h3><p class="quiet">${src}. До ${REVIEW_MAX} знаков, без ссылок, телефонов и почты: Маркет такие ответы не пропускает.</p>
+  <ol class="rv-list">${texts.map((t, i) => { const e = reviewTextErrors(t); return `<li><label class="f"><span>Вариант ${i + 1}</span><textarea data-rv="${i}" rows="3" maxlength="${REVIEW_MAX}">${esc(t)}</textarea>${e.length ? `<small class="bad">${esc(e.join('; '))}</small>` : ''}</label><button type="button" class="x" data-act="rv-del" data-n="${i}" aria-label="Убрать вариант ${i + 1}">${icon('x')}</button></li>`; }).join('')}</ol>
+  <p class="err" role="alert"></p>
+  <div class="acts"><button class="btn">Утвердить набор</button><button type="button" class="btn ghost" data-act="rv-save">Сохранить черновик</button><button type="button" class="btn ghost" data-act="rv-add">Добавить вариант</button>${S.rvDraft ? '<button type="button" class="btn ghost" data-act="rv-reset">Отменить правки</button>' : ''}</div></form>
+  ${log.length ? `<h3>Последние ответы</h3><ol class="log">${log.map((e) => { const [k, t] = RV[e.result] || ['', e.result]; return `<li><div class="when">${when(e.at)}<small>${e.n ? `вариант ${e.n}${e.v ? `, набор №${e.v}` : ''}` : ''}</small></div><ul><li><span><a href="#/p/${encodeURIComponent(e.sku || '')}">${esc(S.by.get(e.sku)?.p.name || e.sku || 'товар')}</a></span><span class="st"><span class="dot ${k}"></span>${t}</span>${e.why ? `<small>${esc(e.why)}</small>` : ''}</li></ul></li>`; }).join('')}</ol>` : ''}
+  ${S.demo ? '' : '<p class="quiet">Для работы нужен отдельный ключ Маркета с доступом только «Общение с покупателями» (communication): секрет <code>YM_FEEDBACK_KEY</code> в репе исполнителя. С ключом шире Моржа отвечать откажется.</p>'}</section>`;
+}
+
 // ---------- вход ----------
 export function connect(owner) {
-  return `<div class="gate"><h1>Маржа</h1><p class="lead">Минимальная цена, прибыль и конкуренты по каждому товару на Яндекс Маркете.</p>
+  return `<div class="gate"><img class="mascot" src="icons/morzh.svg" alt="Морж утирает слёзы деньгами" width="160" height="135"><h1>Моржа</h1><p class="lead">Минимальная цена, прибыль и конкуренты по каждому товару на Яндекс Маркете.</p>
   <button class="btn big" data-act="demo">Посмотреть на примере</button>
   <form data-form="connect" autocomplete="off"><h2>Подключить свой магазин</h2>
   <div class="grid">${field('Владелец реп на GitHub', 'owner', owner, '', 'required autocapitalize="off" spellcheck="false"')}${field('Репа с данными', 'data', 'marzha-data', '', 'required autocapitalize="off" spellcheck="false"')}${field('Репа исполнителя', 'exec', 'marzha-exec', '', 'required autocapitalize="off" spellcheck="false"')}
@@ -361,4 +384,4 @@ export function connect(owner) {
   <label class="f"><span>Ваше имя для журнала</span><input name="name" maxlength="40"></label></div>
   <p class="err" role="alert"></p><button class="btn">Подключить</button></form></div>`;
 }
-export const lock = (c) => `<div class="gate"><h1>Маржа</h1><form data-form="unlock" autocomplete="off"><p class="lead">${esc(c.owner)}/${esc(c.data)}</p><label class="f"><span>PIN</span><input name="pin" type="password" inputmode="numeric" required autofocus autocomplete="current-password"></label><p class="err" role="alert"></p><div class="acts"><button class="btn">Открыть</button><button type="button" class="btn ghost" data-act="forget">Забыть токен</button></div></form><button class="btn ghost" data-act="demo">Посмотреть на примере</button></div>`;
+export const lock = (c) => `<div class="gate"><img class="mascot" src="icons/morzh.svg" alt="Морж утирает слёзы деньгами" width="160" height="135"><h1>Моржа</h1><form data-form="unlock" autocomplete="off"><p class="lead">${esc(c.owner)}/${esc(c.data)}</p><label class="f"><span>PIN</span><input name="pin" type="password" inputmode="numeric" required autofocus autocomplete="current-password"></label><p class="err" role="alert"></p><div class="acts"><button class="btn">Открыть</button><button type="button" class="btn ghost" data-act="forget">Забыть токен</button></div></form><button class="btn ghost" data-act="demo">Посмотреть на примере</button></div>`;

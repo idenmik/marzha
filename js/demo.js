@@ -199,6 +199,7 @@ function build() {
       views: [{ id: 'v1', name: 'Мало зарабатывают', view: { by: 'sku', cols: ['margin', 'profit', 'ordered', 'drr', 'price', 'min'], q: '', category: '', abc: '', conds: [{ m: 'margin', op: '<', v: 15 }, { m: 'ordered', op: '>', v: 20 }], sort: 'margin', dir: 'up', chart: null } }, { id: 'v2', name: 'Итоги по месяцам', view: { by: 'month', cols: ['profit', 'rev', 'margin', 'ordered', 'missedProfit'], q: '', category: '', abc: '', conds: [], sort: 'name', dir: 'up', chart: 'profit' } }],
     },
     limits: { ...structuredClone(DEFAULT_LIMITS), blocked: [sku(at('hold'))] },
+    reviews: { cfg: {}, state: null, log: [] },
   };
 }
 
@@ -210,6 +211,7 @@ export class Demo {
   async saveLimits(fn) { return structuredClone((this.db.limits = fn(structuredClone(this.db.limits)))); }
   async saveBatches(fn) { return structuredClone((this.db.batches = fn(structuredClone(this.db.batches)))); }
   async decide(id, d) { this.db.decisions[id] = d; return structuredClone(this.db.decisions); }
+  async saveReviews(fn) { return structuredClone((this.db.reviews.cfg = fn(structuredClone(this.db.reviews.cfg)))); }
   async applyEdits(entries) { const at = new Date().toISOString(); this.db.editLog = [...this.db.editLog, ...entries.map((e) => ({ ...e, state: 'applied', at }))]; return this.putEdits(entries, 'after'); }
   putEdits(entries, way) {
     const r = putChanges(this.db.settings, this.db.batches, entries.flatMap((e) => (way === 'after' ? e.changes : [...e.changes].reverse())), way);

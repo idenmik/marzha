@@ -1,5 +1,5 @@
 // Состояние, переходы и действия.
-import { applyEdits, batchErrors, changedSince, computeAll, editImpact, num } from './core.js';
+import { applyEdits, batchErrors, changedSince, computeAll, editImpact, num, reviewSet } from './core.js';
 import * as AN from './analytics.js';
 import * as AV from './aviews.js';
 import { hover, hoverMap } from './charts.js';
@@ -84,7 +84,7 @@ function touch() {
   if (S.db && !S.demo) idle = setTimeout(() => leave(), 20 * 60000);
 }
 function leave() {
-  store = null; S.db = null; S.cart.clear(); S.trial = S.batch = null;
+  store = null; S.db = null; S.cart.clear(); S.trial = S.batch = S.rvDraft = null;
   closeSheet();
   document.body.classList.remove('in');
   bar();
@@ -94,7 +94,7 @@ function gate() {
   const v = vault.load();
   const guess = /^([\w-]+)\.github\.io$/.exec(location.hostname)?.[1] || '';
   $('#view').innerHTML = v ? V.lock(v.meta) : V.connect(guess);
-  document.title = 'Маржа';
+  document.title = 'Моржа';
 }
 
 // ---------- отрисовка ----------
@@ -110,7 +110,7 @@ function draw({ keep } = {}) {
   const el = $('#view');
   el.innerHTML = page === 'p' ? V.product(S, sku) : page === 'batches' ? V.batches(S) : page === 'a' ? AV.analytics(S, arg, () => V.shop(S)) : page === 'requests' ? V.requests(S) : page === 'settings' ? V.settings(S) : page === 'goods' ? V.products(S) : AV.overview(S, open);
   after(el, sku);
-  document.title = `${page === 'p' ? S.by.get(sku)?.p.name || 'Товар' : TITLES[page] || 'Обзор'} – Маржа`;
+  document.title = `${page === 'p' ? S.by.get(sku)?.p.name || 'Товар' : TITLES[page] || 'Обзор'} – Моржа`;
   for (const a of $$('nav a')) { if (a.getAttribute('href') === `#/${page === 'p' ? 'goods' : TITLES[page] ? page : ''}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); }
   $('#badge').textContent = open || '';
   $('#badge').hidden = !open;
@@ -249,7 +249,25 @@ function batchDraw() {
 }
 
 // ---------- события ----------
+// Ответы на отзывы: сохраняем и показываем свежий reviews.json
+const rvSave = (fn, msg) => save(async () => { S.db.reviews = { ...S.db.reviews, cfg: await store.saveReviews((c) => fn({ ...c })) }; }, msg);
+
 const acts = {
+  'rv-on': async () => {
+    if (!S.db.reviews?.cfg.active) return toast('Сначала утвердите набор вариантов', 'bad');
+    if (!(await ask('Включить ответы на отзывы 5★?', { text: 'Ответы пойдут только на отзывы, оставленные с этой минуты. Старые отзывы не трогаем.', yes: 'Включить' }))) return;
+    await rvSave((c) => ({ ...c, on: true, since: new Date().toISOString(), onBy: store.by }), 'Ответы включены. Первый запуск – в ближайшие 07:23, 13:23 или 19:23');
+  },
+  'rv-off': async () => { if (await ask('Выключить ответы на отзывы?', { text: 'Опубликованные ответы останутся. Отзывы, оставленные, пока ответы выключены, так и останутся без ответа.', yes: 'Выключить' })) await rvSave((c) => ({ ...c, on: false, offAt: new Date().toISOString(), offBy: store.by }), 'Ответы выключены'); },
+  'rv-add': () => { S.rvDraft = [...V.reviewDraft(S), '']; draw({ keep: true }); $$('[data-rv]').at(-1)?.focus(); },
+  'rv-del': (d) => { const l = [...V.reviewDraft(S)]; l.splice(+d.n, 1); S.rvDraft = l; draw({ keep: true }); },
+  'rv-reset': () => { S.rvDraft = null; draw({ keep: true }); },
+  'rv-save': async () => {
+    const { texts } = reviewSet(V.reviewDraft(S));
+    if (!texts.length) return toast('Нет ни одного варианта', 'bad');
+    if (await rvSave((c) => ({ ...c, draft: { texts, by: store.by, at: new Date().toISOString() } }), 'Черновик сохранён. В работу он не идёт, пока не утвердите')) S.rvDraft = null;
+    draw({ keep: true });
+  },
   'edit-undo': async (d) => {
     const e = S.db.editLog.find((x) => x.id === d.id);
     if (!e) return;
@@ -400,6 +418,15 @@ const forms = {
     bar();
     openSheet(V.confirmBox(S));
   },
+  async reviews() {
+    const { texts, errors } = reviewSet(V.reviewDraft(S));
+    if (errors.length) throw new Error(errors[0]);
+    const a = S.db.reviews?.cfg.active;
+    if (a && a.texts.join('\n') === texts.join('\n') && !S.db.reviews.cfg.draft) throw new Error('Этот набор уже утверждён');
+    if (!(await ask(`Утвердить набор из ${texts.length} ${plural(texts.length, 'варианта', 'вариантов', 'вариантов')}?`, { text: S.db.reviews?.cfg.on ? 'Ответы включены: новые отзывы получат эти тексты, начиная с первого.' : 'Ответы пока выключены. Тексты начнут уходить, когда включите.', yes: 'Утвердить' }))) return;
+    if (await rvSave((c) => ({ ...c, active: { v: (c.active?.v || 0) + 1, texts, approvedAt: new Date().toISOString(), approvedBy: store.by }, draft: null }), 'Набор утверждён')) S.rvDraft = null;
+    draw({ keep: true });
+  },
   async try() {},
   async dates(f) {
     const from = f.elements.from.value, to = f.elements.to.value;
@@ -437,6 +464,7 @@ document.addEventListener('input', (e) => {
   if (d.view === 'q') { S.view.q = t.value; S.limit = 60; retable(); return; }
   if (d.cond != null && d.k === 'v') { S.view.conds[d.cond].v = num(t.value); S.limit = 60; retable(); return; }
   if (d.in === 'q') { S.q = t.value; S.limit = 60; relist(); return; }
+  if (d.rv != null) { S.rvDraft ||= [...V.reviewDraft(S)]; S.rvDraft[+d.rv] = t.value; return; }
   const tr = t.closest('form[data-form=try]');
   if (tr) {
     const r = S.by.get(tr.dataset.sku), g = (n) => num(tr.elements[n].value) ?? 0;
