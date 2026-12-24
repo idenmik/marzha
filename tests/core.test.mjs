@@ -272,7 +272,7 @@ test('проверенные цены конкурентов: проверка �
 });
 
 test('правки ассистента: проверка файла', () => {
-  const ok = { id: '20261214-1900', by: 'Ассистент', items: [{ sku: 'A', set: { cost: '2 025', extraRub: 175, boostPct: null }, why: 'накладная' }], batches: [{ op: 'put', batch: { id: 'g1', date: '2026-12-01', name: 'Gisou', cur: 'RUB', items: [{ sku: 'A', qty: 20, price: 2000 }], expenses: [{ name: 'Доставка', amount: 500 }] }, why: 'накладная' }] };
+  const ok = { id: '20261214-1900', by: 'Ассистент', asked: 'поправь себес Gisou', items: [{ sku: 'A', set: { cost: '2 025', extraRub: 175, boostPct: null }, why: 'накладная' }], batches: [{ op: 'put', batch: { id: 'g1', date: '2026-12-01', name: 'Gisou', cur: 'RUB', items: [{ sku: 'A', qty: 20, price: 2000 }], expenses: [{ name: 'Доставка', amount: 500 }] }, why: 'накладная' }] };
   const p = C.parseEdits(ok);
   assert.deepEqual(p.errors, []);
   assert.deepEqual(p.items[0].set, { cost: 2025, extraRub: 175, boostPct: null });
@@ -280,32 +280,58 @@ test('правки ассистента: проверка файла', () => {
   const bad = C.parseEdits({ id: 'x', items: [{ sku: 'A', set: { price: 1, cost: -5 }, why: '' }], batches: [{ op: 'put', batch: { date: 'вчера', items: [] }, why: 'x' }, { op: 'drop', why: 'x' }] });
   assert.ok(bad.errors.some((e) => /price менять нельзя/.test(e)) && bad.errors.some((e) => /cost – число/.test(e)) && bad.errors.some((e) => /нужна причина/.test(e)));
   assert.ok(bad.errors.some((e) => /дату закупки/.test(e)) && bad.errors.some((e) => /put или del/.test(e)));
-  assert.ok(C.parseEdits({ items: ok.items }).errors.some((e) => /^id/.test(e)), 'без id нельзя');
+  assert.ok(C.parseEdits({ asked: ok.asked, items: ok.items }).errors.some((e) => /^id/.test(e)), 'без id нельзя');
+  assert.ok(C.parseEdits({ ...ok, asked: '' }).errors.some((e) => /^asked/.test(e)), 'без просьбы владельца ничего не меняем');
 });
 
 test('правки ассистента: применить, вернуть, повторить без вреда', () => {
   const s0 = { ...C.DEFAULT_SETTINGS, sku: { A: { cost: 2200, targetPct: 20 } } }, b0 = [{ id: 'old', date: '2026-10-01', cur: 'RUB', items: [{ sku: 'B', qty: 5, price: 100 }], expenses: [] }];
   const files = [
-    { file: '2.json', data: { id: '2', items: [{ sku: 'A', set: { targetPct: null }, why: 'общая цель' }] } },
-    { file: '1.json', data: { id: '1', items: [{ sku: 'A', set: { cost: 2025, hold: true }, why: 'накладная' }], batches: [{ op: 'del', id: 'old', why: 'дубль' }, { op: 'del', id: 'nope', why: 'нет такой' }] } },
-    { file: '3.json', data: { id: '3', items: [{ sku: 'A', set: { foo: 1 }, why: 'x' }] } },
+    { file: '2.json', data: { id: '2', asked: 'верни общую цель', items: [{ sku: 'A', set: { targetPct: null }, why: 'общая цель' }] } },
+    { file: '1.json', data: { id: '1', asked: 'себес по накладной', items: [{ sku: 'A', set: { cost: 2025, hold: true }, why: 'накладная' }], batches: [{ op: 'del', id: 'old', why: 'дубль' }, { op: 'del', id: 'nope', why: 'нет такой' }] } },
+    { file: '3.json', data: { id: '3', asked: 'что-то ещё', items: [{ sku: 'A', set: { foo: 1 }, why: 'x' }] } },
   ];
-  const r = C.applyEdits(s0, b0, files);
+  const st0 = C.editState({ settings: s0, batches: b0 }), r = C.applyEdits(st0, files);
   assert.deepEqual(r.applied.map((a) => a.id), ['1', '2'], 'по порядку имён, файл с ошибкой пропущен');
-  assert.deepEqual(r.settings.sku.A, { cost: 2025, hold: true });
-  assert.deepEqual(r.batches, []);
+  assert.deepEqual(r.state.settings.sku.A, { cost: 2025, hold: true });
+  assert.deepEqual(r.state.batches, []);
   assert.deepEqual(s0.sku.A, { cost: 2200, targetPct: 20 }, 'исходные не тронуты');
   assert.equal(r.applied[0].changes.length, 3, 'несуществующую закупку не удаляем');
   // повтор по тем же значениям ничего не портит, применённые второй раз не берём
-  assert.deepEqual(C.putChanges(r.settings, r.batches, r.applied[0].changes).settings, r.settings);
-  assert.deepEqual(C.applyEdits(r.settings, r.batches, files, new Set(['1', '2'])).applied, []);
+  assert.deepEqual(C.putChanges(r.state, r.applied[0].changes), r.state);
+  assert.deepEqual(C.applyEdits(r.state, files, new Set(['1', '2'])).applied, []);
   // вернуть по очереди с конца – получится как было
-  let x = { settings: r.settings, batches: r.batches };
-  for (const a of [...r.applied].reverse()) x = C.putChanges(x.settings, x.batches, [...a.changes].reverse(), 'before');
+  let x = r.state;
+  for (const a of [...r.applied].reverse()) x = C.putChanges(x, [...a.changes].reverse(), 'before');
   assert.deepEqual(x.settings.sku, s0.sku); assert.deepEqual(x.batches, b0);
   // после правки руками меняли – видно, что именно
-  const hand = { ...r.settings, sku: { A: { ...r.settings.sku.A, cost: 2100 } } };
-  assert.deepEqual(C.changedSince(hand, r.batches, r.applied[0].changes).map((c) => c.field), ['cost']);
+  const hand = { ...r.state, settings: { ...r.state.settings, sku: { A: { ...r.state.settings.sku.A, cost: 2100 } } } };
+  assert.deepEqual(C.changedSince(hand, r.applied[0].changes).map((c) => c.field), ['cost']);
+});
+
+test('правки по просьбе владельца: настройки, лимиты, склад, надписи, отзывы', () => {
+  const f = { id: 'e-1', asked: 'Цель 20%, ассистент 9000 в месяц, шаг 20, спиши одну битую, Обзор назови Главная', items: [],
+    settings: [{ path: 'target.pct', to: '20', why: 'просил' }, { path: 'fixed', to: [{ name: 'Ассистент', rub: 9000, from: '2026-12' }], why: 'просил' }],
+    limits: [{ path: 'maxStepPct', to: 20, why: 'просил' }, { path: 'stop', to: true, why: 'просил' }],
+    stock: [{ op: 'put', rec: { date: '2026-12-20', kind: 'out', sku: 'A', qty: 1, note: 'брак' }, why: 'разбили' }],
+    texts: [{ from: 'Обзор', to: 'Главная' }], reviews: { texts: ['Спасибо!'] } };
+  assert.deepEqual(C.parseEdits(f).errors, []);
+  const st = C.editState({ settings: { target: { mode: 'price', pct: 15 } } }), r = C.applyEdits(st, [{ file: 'e-1.json', data: f }]), s = r.state;
+  assert.deepEqual([s.settings.target, s.settings.fixed[0].rub, s.limits.maxStepPct, s.limits.stop, s.stock[0].id, s.settings.texts], [{ mode: 'price', pct: 20 }, 9000, 20, true, 'e-1-s1', { 'Обзор': 'Главная' }]);
+  assert.deepEqual(s.reviews.draft.texts, ['Спасибо!']); assert.equal(s.reviews.active, undefined, 'набор ответов утверждает только владелец');
+  const back = C.putChanges(s, [...r.applied[0].changes].reverse(), 'before');
+  assert.deepEqual([back.settings.target.pct, back.settings.fixed, back.limits, back.stock, back.settings.texts], [15, [], C.DEFAULT_LIMITS, [], {}], 'всё возвращается');
+  const imp = C.editImpact([], st, s, r.applied[0].changes).map((x) => x.path);
+  assert.deepEqual(imp, ['target.pct', 'maxStepPct'], 'цель и лимит – крупное, включить стоп-кран – нет');
+  const bad = (o) => C.parseEdits({ id: 'e-2', asked: 'сделай так', ...o }).errors.join('; ');
+  assert.match(bad({ settings: [{ path: 'sku', to: {}, why: 'x' }] }), /sku менять нельзя/);
+  assert.match(bad({ settings: [{ path: '__proto__', to: 1, why: 'x' }] }), /менять нельзя/);
+  assert.match(bad({ settings: [{ path: 'target.pct', to: -1, why: 'x' }] }), /число от 0/);
+  assert.match(bad({ limits: [{ path: 'maxStepPct', to: 90, why: 'x' }] }), /число от 1 до 50/);
+  assert.match(bad({ settings: [{ path: 'fixed', to: [{ name: 'X', rub: 5, from: 'декабрь' }], why: 'x' }] }), /ГГГГ-ММ/);
+  assert.match(bad({ stock: [{ op: 'put', rec: { date: '2026-12-20', kind: 'out', sku: 'A', qty: 1 }, why: 'x' }] }), /почему списали/);
+  assert.match(bad({ texts: [{ from: 'Обзор', to: '<img src=x>' }] }), /нельзя < и >/);
+  assert.match(bad({ keys: { YM_KEY: 'x' } }), /ни одной правки/, 'ключей среди правок нет');
 });
 
 test('правки ассистента: крупные изменения помечаются', () => {

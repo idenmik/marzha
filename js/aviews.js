@@ -72,8 +72,10 @@ const bars = (list, f, cls = '') => { const m = Math.max(...list.map((x) => Math
 function todos(S, open) {
   const order = (x) => x.id === 'none' || x.id === 'late';
   const fresh = (S.db.editLog || []).filter((e) => !e.seen && e.state === 'applied'), edits = { n: fresh.length, big: fresh.some((e) => (e.impact || []).some((x) => x.big)) };
-  return S.live ? [...A.todo(S.full).filter(order), ...A.todo(S.an, { open, edits }).filter((x) => !order(x))].sort((a, b) => b.level - a.level || b.sum - a.sum) : A.todo(S.full, { open, edits });
+  return S.live ? [...A.todo(S.full).filter(order), ...A.todo(S.an, { open, edits, health: healthOf(S) }).filter((x) => !order(x))].sort((a, b) => b.level - a.level || b.sum - a.sum) : A.todo(S.full, { open, edits, health: healthOf(S) });
 }
+// Что не так с самой Моржей: считаем здесь же, чтобы не ждать сводки
+const healthOf = (S) => (S.demo ? [] : A.problems({ status: S.db.status, exec: { keys: S.db.keys, state: S.db.state, reviews: { on: S.db.reviews?.cfg.on, state: S.db.reviews?.state } }, A: S.full, ship: null, till: S.conn?.till, now: new Date().toISOString() }).filter((x) => x.level > 1));
 export function overview(S, open) {
   if (!S.full.rows.length) return `<header class="head"><h1>Обзор</h1></header><div class="empty-box"><img class="mascot sm" src="icons/morzh.svg" alt="" width="88" height="74"><h2>Данных пока нет</h2><p>Сборщик ещё не принёс каталог. Запустите сбор на GitHub: репа с данными, вкладка Actions, «Сбор данных Маркета», Run workflow.</p><a class="btn" href="#/settings">Проверить состояние</a></div>`;
   const [t, was] = pair(S), list = todos(S, open), sum = list.reduce((s, x) => s + x.sum, 0);
@@ -92,10 +94,10 @@ function movers(S) {
 }
 
 // ---------- разделы ----------
-export const TABS = [['money', 'Деньги'], ['goods', 'Товары'], ['stock', 'Запасы'], ['ads', 'Реклама'], ['prices', 'Смены цен'], ['table', 'Таблица'], ['shop', 'Магазин']];
+export const TABS = [['money', 'Деньги'], ['months', 'Месяцы'], ['goods', 'Товары'], ['stock', 'Запасы'], ['ads', 'Реклама'], ['reviews', 'Отзывы и возвраты'], ['prices', 'Смены цен'], ['table', 'Таблица'], ['shop', 'Магазин']];
 export function analytics(S, tab, extra) {
-  const t = TABS.some((x) => x[0] === tab) ? tab : 'money', body = { money, goods, stock: (x) => stock(whole(x)), ads, prices, table, shop: () => extra() }[t](S);
-  return `<header class="head"><h1>Аналитика</h1></header><div class="tabs" role="navigation" aria-label="Разделы аналитики">${TABS.map(([id, n]) => `<a href="#/a/${id}" ${id === t ? 'aria-current="page"' : ''}>${n}</a>`).join('')}</div>${['stock', 'prices', 'shop'].includes(t) ? '' : ranges(S)}${body}`;
+  const t = TABS.some((x) => x[0] === tab) ? tab : 'money', body = { money, months: (x) => months(whole(x)), goods, stock: (x) => stock(whole(x)), ads, reviews: (x) => reviews(whole(x)), prices, table, shop: () => extra() }[t](S);
+  return `<header class="head"><h1>Аналитика</h1></header><div class="tabs" role="navigation" aria-label="Разделы аналитики">${TABS.map(([id, n]) => `<a href="#/a/${id}" ${id === t ? 'aria-current="page"' : ''}>${n}</a>`).join('')}</div>${['stock', 'prices', 'shop', 'months'].includes(t) ? '' : ranges(S)}${body}`;
 }
 
 function money(S) {
@@ -115,6 +117,32 @@ function money(S) {
   ${was ? `<section><h2>Что изменило прибыль</h2>${movers(S)}</section>` : ''}
   <section><h2>Прибыль по брендам</h2>${split('brand')}</section>
   <section><h2>Прибыль по категориям</h2>${split('category')}</section>`;
+}
+
+// ---------- месяцы ----------
+// Прибыль магазина: с продаж минус подписка, менеджер и постоянные расходы. И сверка наших сумм с отчётами Маркета.
+const mName = (m) => `${MONTH[+m.slice(5) - 1]} ${m.slice(0, 4)}`;
+function months(S) {
+  const l = A.months(S.an);
+  if (!l.length) return '<div class="empty-box"><h2>Данных пока нет</h2><p>Появятся после первых доставленных заказов.</p></div>';
+  const cost = (x) => [...x.market, ...x.own], tip = (x) => cost(x).map((y) => `${y.name} ${rub(y.rub)}`).join(', ');
+  const cur = l.find((x) => !x.open && !x.short) || l[0], bad = l.filter((x) => x.check.some((c) => c.bad));
+  return `<section class="first"><p class="lead">Сколько осталось магазину после всего: прибыль с продаж минус подписка и менеджер Маркета, минус ваши <a href="#/settings">постоянные расходы</a>.</p>
+  <div class="scroll"><table class="wide sticky"><thead><tr><th>Месяц</th><th class="num">Выручка</th><th class="num">Штук</th><th class="num">С продаж</th><th class="num">Маржа</th><th class="num" title="Подписка, персональный менеджер и всё, что Маркет берёт с магазина целиком">Подписка, менеджер</th><th class="num" title="Постоянные расходы из настроек">Свои расходы</th><th class="num">Магазину</th><th>Сверка</th></tr></thead><tbody>${l.map((x) => `<tr><td>${mName(x.m)}<small>${x.open ? 'ещё идёт' : x.short ? 'данные не за весь месяц' : ''}</small></td><td class="num">${rub(x.t.rev)}</td><td class="num">${n0(x.t.got)}</td><td class="num">${rub(x.t.profit)}</td><td class="num">${pct(A.metric('margin').get(x.t))}</td><td class="num">${x.known ? rub(x.market.reduce((s, y) => s + y.rub, 0)) : '–'}</td><td class="num">${rub(x.own.reduce((s, y) => s + y.rub, 0))}</td><td class="num ${x.net < 0 ? 'bad' : ''}" title="${esc(tip(x))}"><strong>${x.known ? rub(x.net) : '–'}</strong></td><td>${!x.check.length ? '<span class="quiet">не с чем</span>' : x.open ? '<span class="quiet">после конца месяца</span>' : x.check.some((c) => c.bad) ? `<span class="dot bad"></span>расходится: ${esc(x.check.filter((c) => c.bad).map((c) => c.name.toLowerCase()).join(', '))}` : '<span class="dot good"></span>сходится'}</td></tr>`).join('')}</tbody></table></div>
+  <p class="quiet">Прибыль с продаж – по дню доставки, как везде в Морже. Подписку и менеджера берём из отчёта Маркета по дню списания.</p></section>
+  ${[cur, ...bad.filter((x) => x !== cur).slice(0, 2)].filter((x) => x.check.length).map((x) => `<section><h2>Сверка: ${mName(x.m).toLowerCase()}</h2><div class="scroll"><table class="wide"><thead><tr><th>Что</th><th class="num">В Морже</th><th class="num">У Маркета</th><th class="num">Разница</th><th>Откуда у Маркета</th></tr></thead><tbody>${x.check.map((c) => `<tr><td><span class="dot ${c.bad ? 'bad' : 'good'}"></span>${c.name}</td><td class="num">${fmt(c.f, c.ours)}</td><td class="num">${fmt(c.f, c.theirs)}</td><td class="num">${Math.abs(c.pct) < 0.05 ? 'нет' : `${c.diff > 0 ? '+' : ''}${pct(c.pct)}`}</td><td>${c.src}</td></tr>`).join('')}</tbody></table></div>${cost(x).length ? `<p class="quiet">С магазина в этом месяце: ${esc(tip(x))}.</p>` : ''}</section>`).join('')}
+  <p class="quiet foot-note">Разницу до 3% обычно даёт граница месяца: заказ доставлен в одном, а услугу Маркет записал в другом.</p>`;
+}
+
+// ---------- отзывы и возвраты ----------
+function reviews(S) {
+  const F = S.an.reviews, l = Object.entries(F.skus || {}).map(([sku, v]) => ({ sku, name: S.an.by.get(sku)?.p.name, ...v })).filter((x) => x.name && x.n), all = l.reduce((t, x) => ({ n: t.n + x.n, s: t.s + x.avg * x.n }), { n: 0, s: 0 });
+  const low = l.filter((x) => x.avg < 4.5).sort((a, b) => a.avg - b.avg), last = (F.last || []).slice(0, 12), R = A.returnStats(S.an, S.range), un = R.list.reduce((s, x) => s + x.unbought, 0), back = R.list.reduce((s, x) => s + x.returned, 0);
+  const card = (n, v, sub) => `<div class="kpi"><span>${n}</span><strong>${v}</strong><small>${sub}</small></div>`, star = (x) => String(Math.round(x * 10) / 10).replace('.', ',');
+  return `<div class="kpis n4">${card('Средняя оценка', all.n ? star(all.s / all.n) : '–', all.n ? `${n0(all.n)} ${plural(all.n, 'отзыв', 'отзыва', 'отзывов')} за полгода` : 'отзывов ещё нет')}${card('Плохих без ответа', (F.last || []).filter((x) => x.rating <= 3 && !x.answered).length, 'оценка 3 и ниже')}${card('Не выкупили', `${n0(un)} шт.`, 'за выбранный период')}${card('Вернули', `${n0(back)} шт.`, R.why[0] ? `чаще всего: ${A.RETURN_WHY[R.why[0][0]] || 'другое'}` : 'возвратов нет')}</div>
+  <section><h2>Отзывы ниже пяти</h2>${last.length ? `<ul class="weak">${last.map((x) => `<li><span><a href="${link(x.sku)}">${esc(S.an.by.get(x.sku)?.p.name || x.sku)}</a><small>${esc(x.text || 'без текста')}</small></span><span><strong>${x.rating} из 5</strong><small>${date(x.at)}, ${x.answered ? 'ответили' : '<b class="bad">без ответа</b>'}</small></span></li>`).join('')}</ul>` : '<p class="quiet">Таких отзывов нет.</p>'}</section>
+  ${low.length ? `<section><h2>Товары с оценкой ниже 4,5</h2><div class="scroll"><table class="wide"><thead><tr><th>Товар</th><th class="num">Оценка</th><th class="num">За 90 дней</th><th class="num">Отзывов</th></tr></thead><tbody>${low.slice(0, 20).map((x) => `<tr><td><a href="${link(x.sku)}">${esc(x.name)}</a></td><td class="num">${star(x.avg)}</td><td class="num">${x.n90 ? star(x.avg90) : '–'}</td><td class="num">${n0(x.n)}</td></tr>`).join('')}</tbody></table></div></section>` : ''}
+  <section><h2>Невыкупы и возвраты по товарам</h2>${R.list.length ? `<div class="scroll"><table class="wide sticky"><thead><tr><th>Товар</th><th class="num">Заказали</th><th class="num">Не выкупили</th><th class="num">Вернули</th><th class="num">Доля</th><th>Почему вернули</th></tr></thead><tbody>${R.list.slice(0, 40).map((x) => `<tr><td><a href="${link(x.sku)}">${esc(x.name)}</a></td><td class="num">${n0(x.ordered)}</td><td class="num">${n0(x.unbought)}</td><td class="num">${n0(x.returned)}</td><td class="num">${pct(x.share)}</td><td>${esc(Object.entries(x.why).map(([k, n]) => `${A.RETURN_WHY[k] || k}${n > 1 ? ` (${n})` : ''}`).join(', '))}</td></tr>`).join('')}</tbody></table></div><p class="quiet">Причину покупатель называет только при возврате, у невыкупа её нет.</p>` : '<p class="quiet">За этот период их не было.</p>'}</section>`;
 }
 
 // FBS, DBS и Экспресс: у каждой модели свои услуги Маркета, у DBS ещё доставка СДЭК
@@ -164,7 +192,14 @@ function ads(S) {
   return `${kpis(S, ['promo', 'drr', 'eat', 'profit'], t, was)}
   ${S.an.firstDone ? `<section><h2>Органика</h2>${kpis(S, ['org', 'orgShare', 'orgRev', 'orgRevShare'], t, was)}<p class="quiet">Доставленное, за которое Маркет не списал за буст продаж. Продажу он приписывает бусту, если покупатель пришёл с продвигаемого места. Это не значит, что без буста её бы не было.</p></section>` : ''}
   <section><h2>Реклама, % выручки по неделям</h2>${timeChart(S, 'ad', 'drr', { by: 'week', height: 170, range: long(S) })}</section>
+  ${bidsBox(S)}
   <section><h2>По товарам</h2><p class="quiet">Маркет не говорит, сколько заказов было бы без рекламы. Здесь видно, сколько прибыли она забирает и остаётся ли что-то после неё.</p>${l.length ? `<div class="scroll"><table class="wide sticky"><thead><tr><th>Товар</th><th>Итог</th><th class="num">Потратили</th><th class="num">% выручки</th><th class="num">Прибыль до рекламы</th><th class="num">Осталось</th></tr></thead><tbody>${l.map((x) => `<tr><td><a href="${link(x.sku)}">${esc(x.name)}</a></td><td><span class="dot ${{ good: 'good', bad: 'bad', warn: 'amber' }[A.ADS[x.state][1]] || ''}"></span>${A.ADS[x.state][0]}</td><td class="num">${rub(x.spent)}</td><td class="num">${pct(x.drr)}</td><td class="num">${rub(x.before)}</td><td class="num ${x.profit < 0 ? 'bad' : ''}">${rub(x.profit)}</td></tr>`).join('')}</tbody></table></div>` : '<p class="quiet">За этот период расходов на рекламу нет.</p>'}</section>`;
+}
+
+// Какую ставку держит цель и сколько показов она даёт
+function bidsBox(S) {
+  const l = S.an.rows.map((r) => A.bidAdvice(S.an, r.p.sku)).filter((x) => x && x.state !== 'ok').sort((a, b) => ({ off: 0, down: 1, up: 2 })[a.state] - ({ off: 0, down: 1, up: 2 })[b.state] || (S.an.by.get(b.sku).p.s30?.ordered || 0) - (S.an.by.get(a.sku).p.s30?.ordered || 0));
+  return `<section id="bids"><h2>Ставки буста</h2><p class="quiet">До какой ставки держится ваша цель по прибыли и сколько показов она даёт, по оценке Маркета. Ставите вы сами в кабинете. Ставку из кабинета Маркет не отдаёт, поэтому «списывают» – это средняя по заказам.</p>${l.length ? `<div class="scroll"><table class="wide sticky"><thead><tr><th>Товар</th><th>Совет</th><th class="num">Списывают</th><th class="num">Цель держится до</th><th class="num">Поставить</th><th class="num">Доля показов</th></tr></thead><tbody>${l.slice(0, 40).map((x) => `<tr><td><a href="${link(x.sku)}">${esc(x.name)}</a></td><td title="${esc(x.text)}"><span class="dot ${{ good: 'good', bad: 'bad', warn: 'amber' }[A.BIDS[x.state][1]]}"></span>${A.BIDS[x.state][0]}</td><td class="num">${pct(x.paid)}</td><td class="num">${pct(x.room)}</td><td class="num"><strong>${x.state === 'off' ? 'без буста' : pct(x.to)}</strong></td><td class="num">${x.state === 'off' ? '' : (() => { const s = A.shareAt(S.an.by.get(x.sku).p.bidRec, x.to); return s ? `${x.now != null ? `${n0(x.now)} → ` : ''}${n0(Math.round(s))}%` : '–'; })()}</td></tr>`).join('')}</tbody></table></div>` : '<p class="quiet">Все ставки в порядке.</p>'}</section>`;
 }
 
 // ---------- смены цен ----------
@@ -244,9 +279,9 @@ export function sheet(S) {
 // ---------- кусочки для других экранов ----------
 export function productStats(all, sku) {
   const S = whole(all);
-  const keep = (s) => s === sku, [t, was] = pair(S, keep), mv = A.priceMoves(S.an).filter((x) => x.sku === sku), st = A.supply(S.an).find((x) => x.sku === sku), k = A.abc(S.an, S.range).get(sku), w = A.weakSpots(S.an, S.range).find((x) => x.sku === sku);
+  const keep = (s) => s === sku, [t, was] = pair(S, keep), mv = A.priceMoves(S.an).filter((x) => x.sku === sku), st = A.supply(S.an).find((x) => x.sku === sku), k = A.abc(S.an, S.range).get(sku), w = A.weakSpots(S.an, S.range).find((x) => x.sku === sku), bid = A.bidAdvice(S.an, sku), rv = S.an.reviews.skus?.[sku];
   return `<section><h2>Показатели</h2>${ranges(S, false)}${kpis(S, ['profit', 'rev', 'margin', 'roi', 'ordered', 'buyout', 'drr', 'unit'], t, was)}
-  <ul class="facts">${k ? `<li>Класс ${k}: ${{ A: 'один из главных источников прибыли', B: 'средний вклад в прибыль', C: 'вклад в прибыль маленький' }[k]}.</li>` : ''}${st ? `<li>Запас: ${A.STOCK[st.state][0].toLowerCase()}${st.stock && st.left != null ? `, хватит примерно на ${n0(Math.round(st.left))} ${plural(Math.round(st.left), 'день', 'дня', 'дней')}` : ''}${st.coming ? `, едет ещё ${n0(st.coming)}` : ''}${st.need && !st.losing ? `. Заказать ${n0(st.need)} ${st.need % 1 ? '' : plural(st.need, 'штуку', 'штуки', 'штук')} ${st.orderBy <= S.an.today ? 'сейчас' : `до ${date(st.orderBy)}`}` : ''}.</li>` : ''}${w ? `<li>${w.title}: ${A.metric(w.m).name.toLowerCase()} ${pct(w.value)}, в среднем по магазину ${pct(w.avg)}. ${w.text}</li>` : ''}</ul></section>
+  <ul class="facts">${k ? `<li>Класс ${k}: ${{ A: 'один из главных источников прибыли', B: 'средний вклад в прибыль', C: 'вклад в прибыль маленький' }[k]}.</li>` : ''}${st ? `<li>Запас: ${A.STOCK[st.state][0].toLowerCase()}${st.stock && st.left != null ? `, хватит примерно на ${n0(Math.round(st.left))} ${plural(Math.round(st.left), 'день', 'дня', 'дней')}` : ''}${st.coming ? `, едет ещё ${n0(st.coming)}` : ''}${st.need && !st.losing ? `. Заказать ${n0(st.need)} ${st.need % 1 ? '' : plural(st.need, 'штуку', 'штуки', 'штук')} ${st.orderBy <= S.an.today ? 'сейчас' : `до ${date(st.orderBy)}`}` : ''}.</li>` : ''}${w ? `<li>${w.title}: ${A.metric(w.m).name.toLowerCase()} ${pct(w.value)}, в среднем по магазину ${pct(w.avg)}. ${w.text}</li>` : ''}${bid ? `<li>${A.BIDS[bid.state][0]}. ${esc(bid.text)}.</li>` : ''}${rv?.n ? `<li>Оценка ${String(Math.round(rv.avg * 10) / 10).replace('.', ',')} по ${n0(rv.n)} ${plural(rv.n, 'отзыву', 'отзывам', 'отзывам')} за полгода.</li>` : ''}</ul></section>
   <section><h2>Прибыль по ${{ day: 'дням', week: 'неделям', month: 'месяцам' }[stepOf(S.range)]}</h2>${timeChart(S, 'pp', 'profit', { keep, height: 180 })}</section>
   <section><h2>Путь покупателя</h2>${steps(t, was)}</section>
   ${mv.length ? `<section><h2>После смены цены</h2>${moveList(S, mv)}</section>` : ''}`;

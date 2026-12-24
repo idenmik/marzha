@@ -1,5 +1,5 @@
 // Выдуманный магазин, чтобы всё потрогать без ключа и токена. Полгода истории, живёт в памяти вкладки: перезагрузили страницу – начали заново.
-import { DEFAULT_LIMITS, DEFAULT_SETTINGS, attachVerified, checkChange, putChanges } from './core.js';
+import { DEFAULT_LIMITS, DEFAULT_SETTINGS, attachVerified, checkChange, editState, putChanges } from './core.js';
 import { newId } from './store.js';
 import { addDays, today } from './ui.js';
 
@@ -87,7 +87,7 @@ function build() {
       for (let j = 0; j < q; j++) if (rnd() < (o.back || 0.08)) no++;
       const ready = a > 9 ? 1 : a > 2 ? (a - 2) / 8 : 0, got = Math.round((q - no) * ready), ret = Math.round(no * 0.25);
       (sales[d] ||= {})[sku] = [shows, shows * 6, clicks, cart, q, q * then.price, got, got * then.price, no - ret, ret];
-      if (q) (orders[d] ||= {})[sku] = { got, rev: got * then.price, fee: cut(then.price) * got, boost: (got * then.price * boost) / 100, loss: no * ready * 120, bid: 0, bidRev: 0, way: q - got - Math.round(no * ready), wayRev: (q - got - Math.round(no * ready)) * then.price };
+      if (q) (orders[d] ||= {})[sku] = { got, rev: got * then.price, fee: cut(then.price) * got, boost: (got * then.price * boost) / 100, loss: no * ready * 120, bid: 0, bidRev: 0, out: q - Math.round(no * 0.3), way: q - got - Math.round(no * ready), wayRev: (q - got - Math.round(no * ready)) * then.price };
       all += q - no;
       const rv = rival ? Math.round(rival * (1 + Math.sin(n / 9 + i) * 0.04 * (1 - n / N))) : null;
       (hist[d] ||= {})[sku] = [then.price, rv, rival ? Math.round(rival * 1.03) : null, Math.round(price * 0.97), 0];
@@ -106,7 +106,8 @@ function build() {
       url: null, dims: { length: 22, width: 14, height: 8, weight }, fees: i % 5 === 4 ? { FBS: F, FBY: F.filter((f) => f.type !== 'SORTING').map((f) => (f.type === 'MIDDLE_MILE' ? { ...f, value: f.value + 12 } : f)) } : { FBS: F },
       comp: rival ? { market: rival, marketShop: SHOPS[i % SHOPS.length], marketIsUs: !!o.us, outside: Math.round(rival * 1.03), outsideName: 'другая площадка', lowest: rival } : {},
       green: Math.round(price * (k ? Math.min(1.05, k + 0.01) : 0.97)), red: Math.round(price * 1.1), quarantine: !!o.quarantine,
-      fact: { boostPct: boost || null, showsRub: i % 4 === 0 ? 14 + (i % 7) * 3 : null, lossRub: 11.4, lossApprox: perDay < 1, feePct: Math.round(((cut(price) / price) * 100 + (o.wrongFee || 0)) * 10) / 10, feeUnits: s30.delivered },
+      stocks: { 1: stock, 2: i % 9 === 4 ? stock + 14 : i % 3 ? stock : 0 }, bidRec: [[Math.round(boost * 0.8 + 2), 30], [Math.round(boost + 6), 60], [Math.round(boost * 1.3 + 9), 80], [Math.round(boost * 1.5 + 13), 95]],
+      fact: { boostPct: boost || null, boostSrc: boost ? 'billed' : undefined, bidSetPct: boost || null, showsRub: i % 4 === 0 ? 14 + (i % 7) * 3 : null, lossRub: 11.4, lossApprox: perDay < 1, feePct: Math.round(((cut(price) / price) * 100 + (o.wrongFee || 0)) * 10) / 10, feeUnits: s30.delivered },
       promos, s30, p30: sum(N - 60, N - 30),
     });
   });
@@ -161,16 +162,15 @@ function build() {
   const decisions = { 'demo-old-a': { at: ago(41), by: 'Вы', items: { 'DM-109': 'принято', 'DM-134': 'принято' } }, 'demo-old-b': { at: ago(11), by: 'Вы', rejected: true, why: 'Не хочу распродавать, везём новую партию' } };
 
   // ---------- отчёты Маркета ----------
-  const share = { clusterMoscow: 0.46, clusterSaintPetersburg: 0.21, clusterEkaterinburg: 0.13, clusterRostovOnDon: 0.11, clusterKazan: 0.09 };
-  const geo = products.map((p) => ({ offerId: p.sku, deliveredItems: p.s30.delivered, localSales: Math.round(p.s30.delivered * 0.4), ...Object.fromEntries(Object.entries(share).map(([c, x]) => [c, Math.round(p.s30.delivered * x)])) }));
+  const geo = [['Москва', 0.41], ['Санкт-Петербург', 0.17], ['Екатеринбург', 0.09], ['Казань', 0.07], ['Ростов-на-Дону', 0.06], ['Новосибирск', 0.05], ['Краснодар', 0.04]].map(([name, k]) => { const n = products.reduce((t, p) => t + p.s30.delivered, 0); return { name, n: Math.round(n * k), rev: Math.round(n * k * 1450) }; });
   const report = (period, from, to) => {
     const t = { gmv: 0, n: 0, fee: 0, boost: 0, shows: 0, cart: 0, q: 0 };
-    for (const d of days) if (d >= from && d <= to) { for (const v of Object.values(sales[d])) { t.shows += v[0]; t.cart += v[3]; t.q += v[4]; } for (const x of Object.values(orders[d] || {})) { t.gmv += x.rev; t.n += x.got; t.fee += x.fee; t.boost += x.boost; } }
+    for (const d of days) if (d >= from && d <= to) { for (const v of Object.values(sales[d])) { t.shows += v[0]; t.cart += v[3]; t.q += v[4]; } for (const x of Object.values(done[d] || {})) { t.gmv += x.rev; t.n += x.got; t.fee += x.fee; t.boost += x.boost; } }
     const ads = t.gmv * 0.012;
-    return { period, gmv: Math.round(t.gmv), ordersDelivered: t.n, ordersAvgPrice: Math.round(t.gmv / (t.n || 1)), servicesWithoutPromotion: Math.round(t.fee), promotionServices: Math.round(t.boost + ads), boost: Math.round(t.boost), promotionWithShows: Math.round(ads), shows: t.shows, toCartConversion: Math.round((t.cart / t.shows) * 1000) / 10, toOrderConversion: Math.round((t.q / t.cart) * 1000) / 10 };
+    return { period, gmv: Math.round(t.gmv), ordersDelivered: t.n, orderItemsDelivered: t.n, ordersAvgPrice: Math.round(t.gmv / (t.n || 1)), servicesWithoutPromotion: Math.round(t.fee), promotionServices: Math.round(t.boost + ads), boost: Math.round(t.boost), promotionWithShows: Math.round(ads), shows: t.shows, toCartConversion: Math.round((t.cart / t.shows) * 1000) / 10, toOrderConversion: Math.round((t.q / t.cart) * 1000) / 10 };
   };
-  const ru = (d) => d.split('-').reverse().slice(0, 2).join('.'), weeks = [8, 7, 6, 5, 4, 3, 2, 1].map((w) => { const a = addDays(T, -7 * w), b = addDays(a, 6); return report(`${ru(a)} – ${ru(b)}`, a, b); });
-  const months = [...new Set(days.map((d) => d.slice(0, 7)))].slice(1).map((m) => report(new Date(`${m}-15`).toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' }).replace(' г.', ''), `${m}-01`, `${m}-31`));
+  const ru = (d) => d.split('-').reverse().join('.'), weeks = [1, 2, 3, 4, 5, 6, 7, 8].map((w) => { const a = addDays(T, -7 * w), b = addDays(a, 6); return report(`${ru(a)} — ${ru(b)}`, a, b); });
+  const months = [...new Set(days.map((d) => d.slice(0, 7)))].slice(1).map((m) => report(new Date(`${m}-15`).toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' }).replace(' г.', ''), `${m}-01`, `${m}-31`)).reverse();
   const rank = Object.fromEntries(cats.slice(0, 5).map((c, i) => [1000 + i, { name: c, updated: T, rows: [{ day: addDays(T, -1), position: [41, 118, 73, 205, 64][i], sellersCount: [630, 1480, 2120, 1790, 910][i], share: [0.7, 0.3, 0.4, 0.1, 0.5][i], gmv: 5400, nearestCompetitorGmv: 5900 }] }]));
 
   // ассистент проверил конкурентов у двух товаров: у второго «лучшая цена» Маркета оказалась подделкой
@@ -184,17 +184,32 @@ function build() {
     ] } }], T);
   }
 
+  // ---------- услуги Маркета с магазина, невыкупы, отзывы, склад ----------
+  const svc = { days: {}, sheets: { placement: { name: 'Размещение товара', kind: 'order' }, boost: { name: 'Буст продаж', kind: 'order' }, 'cpm-boost': { name: 'Буст показов', kind: 'ads' }, business_subscription: { name: 'Подписка', kind: 'store' }, personal_manager: { name: 'Персональный менеджер', kind: 'store' } } };
+  for (const d of days) {
+    const l = Object.values(done[d] || {}), sum = (k) => Math.round(l.reduce((t, x) => t + x[k], 0) * 100) / 100, got = Object.entries(done[d] || {}).reduce((t, [k, x]) => t + (products.find((p) => p.sku === k).fact.showsRub || 0) * x.got, 0);
+    svc.days[d] = { placement: [Math.round((sum('fee') + sum('loss')) * 70) / 100, Math.round((sum('fee') + sum('loss')) * 30) / 100, 0], boost: [sum('boost'), 0, 0], 'cpm-boost': [Math.round(got), 0, 210], ...(d.endsWith('-03') ? { business_subscription: [6990, 0, 0] } : {}), ...(d.endsWith('-28') ? { personal_manager: [10000, 0, 0] } : {}) };
+  }
+  const RW = ['DOES_NOT_FIT', 'BAD_QUALITY', 'DAMAGE_DELIVERY', 'DOES_NOT_FIT'], returns = [];
+  products.forEach((p, i) => { for (let j = 0; j < (LIST[i][9].back ? 9 : i % 4); j++) { const made = addDays(T, -3 - ((i * 7 + j * 11) % 80)); returns.push({ id: 9000 + returns.length, order: 700000 + returns.length, type: j % 4 === 3 ? 'RETURN' : 'UNREDEEMED', made, upd: addDays(made, 6) < T ? addDays(made, 6) : T, st: addDays(made, 9) < T ? 'PICKED' : j % 2 ? 'IN_TRANSIT' : 'READY_FOR_PICKUP', till: addDays(made, 9) < T ? null : addDays(T, 2 + (i % 9)), items: [{ sku: p.sku, n: 1, ...(j % 4 === 3 ? { why: RW[i % 4] } : {}) }] }); } });
+  const feedback = { updated: ago(0, 1), skus: {}, last: [] };
+  products.forEach((p, i) => { const n = 4 + (i * 5) % 23, low = LIST[i][9].back ? 3 : i % 11 === 3 ? 2 : 0, five = Math.round((n - low) * 0.8), four = n - low - five; feedback.skus[p.sku] = { n, avg: Math.round(((five * 5 + four * 4 + low * 2) / n) * 100) / 100, stars: [0, low, 0, four, five], n90: Math.ceil(n / 2), avg90: Math.round(((five * 5 + four * 4 + low * 2.4) / n) * 100) / 100 }; if (low) feedback.last.push({ id: 100 + i, sku: p.sku, at: addDays(T, -2 - (i % 20)), rating: 2, text: ['Пришло с царапиной, упаковка мятая.', 'Не как на фото, цвет темнее.', 'Работает, но шумит.'][i % 3], answered: i % 2 === 0 }); });
+  const stockLog = products.slice(0, 30).flatMap((p, i) => { const date = addDays(T, -14), base = Math.max(0, p.stock + days.filter((d) => d > date).reduce((t, d) => t + (orders[d]?.[p.sku]?.out || 0), 0) - returns.filter((x) => x.st === 'PICKED' && x.upd > date && x.items[0].sku === p.sku).length - batches.filter((b) => b.arrives > date && b.arrives <= T).reduce((t, b) => t + (b.items.find((x) => x.sku === p.sku)?.qty || 0), 0)); return [{ id: `st-${i}`, date, kind: 'count', sku: p.sku, qty: base + (i === 7 ? 4 : 0), note: 'пересчитали на полке' }]; });
+  stockLog.push({ id: 'st-out-1', date: addDays(T, -6), kind: 'out', sku: products[5].sku, qty: 2, note: 'брак, треснул корпус' }, { id: 'st-in-1', date: addDays(T, -4), kind: 'in', sku: products[9].sku, qty: 1, note: 'нашлась при уборке' });
+
   const now = ago(0, 1), part = (title, note, d = 0) => ({ title, ok: ago(d, 1), note: note || null });
   const sku = (n) => products[n].sku, at = (f) => LIST.findIndex((x) => x[9][f]);
   return {
     products, sales, hist, orders, done, proposals, batches, decisions, journal, state: { ok: true, at: ago(5) }, editLog: [],
     // ассистент уточнил себестоимость по закупочному документу и добавил подарок в упаковку
-    edits: [{ file: 'demo-e1.json', data: { id: 'demo-e1', created: ago(0, 3), by: 'Ассистент', comment: 'Себестоимость по накладной вместо круглой цифры, подарок – в расходы на штуку.', items: [{ sku: sku(13), set: { cost: 612.5, extraRub: 37 }, why: 'Накладная: 580 ₽ за штуку и 650 ₽ доставки на 20 шт. Подарок 25 ₽ и упаковка 12 ₽ на каждую продажу.' }, { sku: sku(at('dead')), set: { cost: 241 }, why: 'Владелец прислал счёт: 241 ₽ вместо 372 ₽.' }] } }],
-    meta: { business: { name: 'Демо-магазин', onlyDefaultPrice: true, subscription: 'NONE' }, shops: [{ id: 1, name: 'Демо-магазин', model: 'FBS' }], date: T },
-    status: { ok: true, updated: now, parts: { shops: part('Магазины и кабинет'), catalog: part('Каталог и цены', `товаров: ${products.length}`), quarantine: part('Карантин цен', 'в карантине: 1'), stocks: part('Остатки'), fees: part('Тарифы Маркета'), orders: part('Заказы и фактические комиссии'), promos: part('Акции', 'акций: 2'), market: part('Цены конкурентов', `цены рынка есть у ${products.length - 1} из ${products.length} товаров`), sales: part('Показы и продажи по дням'), boost: part('Расходы на буст продаж'), shows: part('Расходы на буст показов'), weeks: part('Показатели по неделям'), months: part('Показатели по месяцам', '', 2), geo: part('География продаж', '', 4), rank: { title: 'Место в категории', ok: ago(1, 1), error: 'Маркет готовил отчёт дольше 10 минут', failed: now } } },
-    shop: { weeks, months, geo, rank },
+    edits: [{ file: 'demo-e1.json', data: { id: 'demo-e1', created: ago(0, 3), by: 'Ассистент', asked: 'Поправь себес у зарядника по накладной и у фонаря по счёту', comment: 'Себестоимость по накладной вместо круглой цифры, подарок – в расходы на штуку.', items: [{ sku: sku(13), set: { cost: 612.5, extraRub: 37 }, why: 'Накладная: 580 ₽ за штуку и 650 ₽ доставки на 20 шт. Подарок 25 ₽ и упаковка 12 ₽ на каждую продажу.' }, { sku: sku(at('dead')), set: { cost: 241 }, why: 'Владелец прислал счёт: 241 ₽ вместо 372 ₽.' }] } }],
+    meta: { business: { name: 'Демо-магазин', onlyDefaultPrice: true, subscription: 'NONE' }, shops: [{ id: 1, name: 'Демо-магазин', model: 'FBS' }, { id: 2, name: 'Демо DBS', model: 'DBS' }], date: T },
+    svc, returns, feedback, stock: stockLog, robot: [], mirror: null,
+    keys: { at: ago(0, 5), price: { set: true, ok: true, scopes: ['PRICING'], error: null }, feedback: { set: false, ok: false, error: 'Секрета нет' } },
+    status: { ok: true, updated: now, parts: { shops: part('Магазины и кабинет'), catalog: part('Каталог и цены', `товаров: ${products.length}`), quarantine: part('Карантин цен', 'в карантине: 1'), stocks: part('Остатки'), fees: part('Тарифы Маркета'), orders: part('Заказы и фактические комиссии'), promos: part('Акции', 'акций: 2'), market: part('Цены конкурентов', `цены рынка есть у ${products.length - 1} из ${products.length} товаров`), sales: part('Показы и продажи по дням'), boost: part('Расходы на буст продаж'), shows: part('Расходы на буст показов'), weeks: part('Показатели по неделям'), months: part('Показатели по месяцам', '', 2), returns: part('Невыкупы и возвраты'), reviews: part('Отзывы'), rank: { title: 'Место в категории', ok: ago(1, 1), error: 'Маркет готовил отчёт дольше 10 минут', failed: now } } },
+    shop: { weeks, months, geo, rank, quality: { 1: { rating: 98, date: addDays(T, -1), items: [['FBS_CANCELLATION_RATE', 0.4], ['FBS_LATE_SHIP_RATE', 1.8]] } } },
     settings: {
-      ...structuredClone(DEFAULT_SETTINGS), target: { mode: 'price', pct: 18 }, extraRub: 12, supply: { lead: 32, cover: 45 },
+      ...structuredClone(DEFAULT_SETTINGS), target: { mode: 'price', pct: 18 }, extraRub: 12, supply: { lead: 32, cover: 45 }, fixed: [{ id: 'help', name: 'Ассистент', rub: 9000, from: addDays(T, -70).slice(0, 7), to: null }],
       sku: { [sku(at('dead'))]: { cost: 372 }, [sku(at('hold'))]: { hold: true }, [sku(at('trial'))]: { targetPct: 5 }, [sku(13)]: { targetPct: 22 } },
       views: [{ id: 'v1', name: 'Мало зарабатывают', view: { by: 'sku', cols: ['margin', 'profit', 'ordered', 'drr', 'price', 'min'], q: '', category: '', abc: '', conds: [{ m: 'margin', op: '<', v: 15 }, { m: 'ordered', op: '>', v: 20 }], sort: 'margin', dir: 'up', chart: null } }, { id: 'v2', name: 'Итоги по месяцам', view: { by: 'month', cols: ['profit', 'rev', 'margin', 'ordered', 'missedProfit'], q: '', category: '', abc: '', conds: [], sort: 'name', dir: 'up', chart: 'profit' } }],
     },
@@ -210,13 +225,16 @@ export class Demo {
   async saveSettings(fn) { return structuredClone((this.db.settings = fn(structuredClone(this.db.settings)))); }
   async saveLimits(fn) { return structuredClone((this.db.limits = fn(structuredClone(this.db.limits)))); }
   async saveBatches(fn) { return structuredClone((this.db.batches = fn(structuredClone(this.db.batches)))); }
+  async saveStock(fn) { return structuredClone((this.db.stock = fn(structuredClone(this.db.stock)))); }
+  async checkKeys() { const at = new Date().toISOString(); this.db.keys = { ...this.db.keys, at: new Date(Date.now() + 1000).toISOString() }; return at; }
+  async keys() { return structuredClone(this.db.keys); }
   async decide(id, d) { this.db.decisions[id] = d; return structuredClone(this.db.decisions); }
   async saveReviews(fn) { return structuredClone((this.db.reviews.cfg = fn(structuredClone(this.db.reviews.cfg)))); }
   async applyEdits(entries) { const at = new Date().toISOString(); this.db.editLog = [...this.db.editLog, ...entries.map((e) => ({ ...e, state: 'applied', at }))]; return this.putEdits(entries, 'after'); }
   putEdits(entries, way) {
-    const r = putChanges(this.db.settings, this.db.batches, entries.flatMap((e) => (way === 'after' ? e.changes : [...e.changes].reverse())), way);
-    this.db.settings = r.settings; this.db.batches = r.batches;
-    return structuredClone({ settings: r.settings, batches: r.batches, log: this.db.editLog });
+    const r = putChanges(editState({ ...this.db, reviews: this.db.reviews.cfg }), entries.flatMap((e) => (way === 'after' ? e.changes : [...e.changes].reverse())), way);
+    Object.assign(this.db, { settings: r.settings, batches: r.batches, limits: r.limits, stock: r.stock }); this.db.reviews.cfg = r.reviews;
+    return structuredClone({ ...r, log: this.db.editLog });
   }
   async revertEdit(entry) { this.db.editLog = this.db.editLog.map((e) => (e.id === entry.id ? { ...e, state: 'reverted', revertedAt: new Date().toISOString() } : e)); return this.putEdits([entry], 'before'); }
   async seenEdits(ids) { this.db.editLog = this.db.editLog.map((e) => (ids.includes(e.id) ? { ...e, seen: true } : e)); return structuredClone(this.db.editLog); }
