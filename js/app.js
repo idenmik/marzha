@@ -123,6 +123,7 @@ function draw({ keep } = {}) {
   $('#badge').hidden = !open;
   $('#fresh').innerHTML = fresh();
   bar();
+  if (page === 'a' && arg === 'months') year();
   scrollTo(0, keep ? y : 0);
 }
 
@@ -139,14 +140,29 @@ function after(el, sku) {
 }
 const retable = () => { const t = $('#tbl'); if (t) { t.innerHTML = AV.tableBody(S); after(t); } };
 
+// Догрузить историю с указанного дня. true – что-то пришло
+async function pull(from) {
+  const h = await store.more(from);
+  if (!h || !S.db) return false;
+  for (const k of ['sales', 'orders', 'done', 'hist']) S.db[k] = { ...h[k], ...S.db[k] };
+  if (h.svc) S.db.svc = { days: { ...h.svc.days, ...S.db.svc?.days }, sheets: { ...h.svc.sheets, ...S.db.svc?.sheets } };
+  return true;
+}
+// Разделу «Месяцы» нужен год: догружаем, только когда его открыли
+let yearFor = null;
+async function year() {
+  if (yearFor === S.db || !store) return;
+  yearFor = S.db;
+  try { if (await pull(addDays(today(), -395))) { recompute(); if (route()[0] === 'a' && route()[1] === 'months') draw({ keep: true }); } } catch (e) { yearFor = null; toast(say(e), 'bad'); }
+}
+
 // Период шире загруженной истории – догружаем месяцы
 async function setRange(id, custom) {
   const R = AN.period(id, today(), custom);
   S.custom = custom || S.custom;
   document.body.classList.add('saving');
   try {
-    const h = await store.more(R.prev.from);
-    if (h) { for (const k of ['sales', 'orders', 'done', 'hist']) S.db[k] = { ...h[k], ...S.db[k] }; if (h.svc) S.db.svc = { days: { ...h.svc.days, ...S.db.svc?.days }, sheets: { ...h.svc.sheets, ...S.db.svc?.sheets } }; S.range = R; recompute(); }
+    if (await pull(R.prev.from)) { S.range = R; recompute(); }
     S.range = R;
   } finally { document.body.classList.remove('saving'); }
   S.limit = 60;
