@@ -416,6 +416,7 @@ export function months(A, count = 13) {
     // вернули после получения: у Маркета они остались в показателях месяца, у нас вычтены
     const back = { n: 0, rev: 0, boost: 0 };
     for (const d of listDays(from, to)) for (const e of Object.values(A.done[d] || {})) if (e.back) { back.n += e.back; back.rev += e.backRev || 0; back.boost += e.backBoost || 0; }
+    if (short && !t.got && out.length) continue; // история началась в последние дни месяца: показывать нечего
     const g = new Map();
     for (const d of listDays(from, to)) for (const [k, v] of Object.entries(A.svc.days[d] || {})) { const x = g.get(k) || g.set(k, [0, 0, 0]).get(k); v.forEach((n, j) => (x[j] += n)); }
     const sheet = (f) => [...g].filter(([k]) => f(A.svc.sheets[k]?.kind, k)).map(([k, v]) => ({ id: k, name: A.svc.sheets[k]?.name || k, rub: r2(v[0] + v[1]), points: r2(v[1]), bonus: r2(v[2]) })), sum = (l) => l.reduce((s, x) => s + x.rub, 0);
