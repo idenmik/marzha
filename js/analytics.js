@@ -1,6 +1,6 @@
 // Аналитика: всё, что считается из продаж, заказов, цен, остатков и закупок. Одна на интерфейс и на сводку для ассистента.
 // Основа – «накопитель» за день по товару. Любая группировка складывает накопители, проценты считаются уже из сумм.
-import { batchCost, breakdown, costOf, isNum, rival, rub, taxShare } from './core.js';
+import { batchCost, boostRoom, breakdown, costOf, fixedOf, isNum, r2, rival, rub, taxShare } from './core.js';
 
 export const addDays = (iso, n) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * 864e5).toISOString().slice(0, 10);
 export const daysBetween = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
@@ -30,8 +30,10 @@ export const catOf = (p) => p?.category || NO_CAT;
 // ---------- подготовка ----------
 // src: { rows (computeAll), sales, orders, done, hist, settings, batches, today }
 // orders – заказы по дню оформления (выкуп, ставки, что едет), done – деньги по дню доставки, отмены, возврата.
+// Необязательные: svc { days, sheets } – услуги Маркета по дням и видам, shop – отчёты по магазину, returns – невыкупы и возвраты,
+// reviews – отзывы, stock – записи склада, shops – магазины кабинета.
 export function prepare(src) {
-  const A = { ...src, sales: src.sales || {}, orders: src.orders || {}, done: src.done || {}, hist: src.hist || {}, batches: src.batches || [], cache: new Map(), paces: new Map() };
+  const A = { ...src, sales: src.sales || {}, orders: src.orders || {}, done: src.done || {}, hist: src.hist || {}, batches: src.batches || [], cache: new Map(), paces: new Map(), svc: src.svc || { days: {}, sheets: {} }, shop: src.shop || {}, returns: src.returns || [], reviews: src.reviews || { skus: {}, last: [] }, stock: src.stock || [], shops: src.shops || [] };
   A.yday = addDays(A.today, -1);
   A.by = new Map(A.rows.map((r) => [r.p.sku, r]));
   A.brands = brandNames(A.rows.map((r) => r.p));
@@ -52,8 +54,24 @@ export function prepare(src) {
     }
   }
   const common = tot.o >= 20 ? Math.min(1, tot.g / tot.o) : 0.9;
+  A.adsOf = adsLine(A);
   A.buyout = (sku) => { const x = per.get(sku); return x && x.o >= 20 ? Math.min(1, x.g / x.o) : common; };
   return A;
+}
+
+// Буст показов, ₽ на доставленную штуку. По дням и товарам Маркет его не отдаёт, но сумму за месяц – да (отчёт по услугам,
+// деньги и баллы, без бонусов подписки). Поэтому за месяц у магазина выходит ровно столько, сколько списали, а между товарами
+// делим так: пока идёт окно в 30 дней – по нынешнему расходу товара, раньше – поровну на штуку.
+function adsLine(A) {
+  const paid = new Map(), units = new Map(), days = Object.keys(A.svc.days).sort(), from = days[0], near = addDays(A.today, -30).slice(0, 7), now = (sku) => A.by.get(sku)?.p.fact?.showsRub || 0;
+  for (const d of days) for (const [k, v] of Object.entries(A.svc.days[d])) if (A.svc.sheets[k]?.kind === 'ads') paid.set(d.slice(0, 7), (paid.get(d.slice(0, 7)) || 0) + v[0] + v[1]);
+  for (const [d, l] of Object.entries(A.done)) for (const [sku, e] of Object.entries(l)) if (e.got) { const m = d.slice(0, 7), u = units.get(m) || units.set(m, { n: 0, w: 0 }).get(m); u.n += e.got; u.w += now(sku) * e.got; }
+  return (sku, day) => {
+    const m = day.slice(0, 7), u = units.get(m);
+    if (!from || from > `${m}-01` || !u?.n) return now(sku);
+    const sum = paid.get(m) || 0;
+    return m >= near && u.w > 0 ? (now(sku) * sum) / u.w : sum / u.n;
+  };
 }
 
 // Себестоимость на дату: партия, которая к этому дню уже пришла. Для самых ранних дней – первая известная.
@@ -106,9 +124,9 @@ export function day(A, d) {
     const e = D[sku];
     if (A.firstDone && d >= A.firstDone) {
       // деньги – в день, когда покупатель получил заказ (или отменил, вернул)
-      if (e) { put(e.got, e.rev, { fee: e.fee, boost: e.boost || e.bid || 0, loss: e.loss, ship: e.ship || 0, ads: (r?.p.fact?.showsRub || 0) * e.got, tax: e.rev * tax, extra: (terms?.extra || 0) * e.got }); t.org += e.org || 0; t.orgRev += e.orgRev || 0; }
+      if (e) { put(e.got, e.rev, { fee: e.fee, boost: e.boost || e.bid || 0, loss: e.loss, ship: e.ship || 0, ads: A.adsOf(sku, d) * e.got, tax: e.rev * tax, extra: (terms?.extra || 0) * e.got }); t.org += e.org || 0; t.orgRev += e.orgRev || 0; }
     } else if (A.firstOrders && d >= A.firstOrders) {
-      if (o) put(o.got, o.rev, { fee: o.fee, boost: o.boost || o.bid || 0, loss: o.loss, ads: (r?.p.fact?.showsRub || 0) * o.got, tax: o.rev * tax, extra: (terms?.extra || 0) * o.got });
+      if (o) put(o.got, o.rev, { fee: o.fee, boost: o.boost || o.bid || 0, loss: o.loss, ads: A.adsOf(sku, d) * o.got, tax: o.rev * tax, extra: (terms?.extra || 0) * o.got });
     } else if (f?.[F.delivered] > 0) {
       // заказов с комиссиями за эти дни нет: считаем по нынешним тарифам
       const n = f[F.delivered], rev = f[F.deliveredSum], u = unitAt(A, sku, rev / n, cost);
@@ -197,11 +215,12 @@ export const total = (A, range, keep) => group(A, 'all', range, keep).get('all')
 
 // Состояние на сейчас: остаток, спрос, замороженные деньги. Прикладывается к накопителю товаров и категорий.
 export function snapshot(A, skus) {
-  const s = { stock: 0, pace: 0, frozen: 0, price: null, min: null, rival: null, n: 0 };
+  const s = { stock: 0, pace: 0, frozen: 0, price: null, min: null, rival: null, rating: null, reviews: null, n: 0 };
   for (const sku of skus) {
     const r = A.by.get(sku);
     if (!r) continue;
     s.n++;
+    if (skus.length === 1) { const v = A.reviews.skus?.[sku]; s.rating = v?.n ? v.avg : null; s.reviews = v?.n ?? null; }
     s.stock += r.p.stock || 0; s.pace += pace(A, sku); s.frozen += (r.p.stock || 0) * (A.costAt(sku, A.today) || 0);
     if (skus.length === 1) { s.price = r.p.price ?? null; s.min = r.c.min; s.rival = rival(r.p)?.price ?? null; }
   }
@@ -254,6 +273,8 @@ export const METRICS = [
   M('pace', 'Запасы', 'Спрос в день', 'n1', 1, (t) => t.s?.pace ?? null, 'Заказов в день, пока товар был в наличии', { goods: true }),
   M('left', 'Запасы', 'Хватит на, дней', 'n', 0, (t) => div(t.s?.stock, t.s?.pace), '', { goods: true }),
   M('frozen', 'Запасы', 'Денег в остатке', 'rub', 0, (t) => t.s?.frozen ?? null, 'Остаток по себестоимости', { goods: true }),
+  M('rating', 'Отзывы', 'Оценка', 'n1', 1, (t) => t.s?.rating ?? null, 'Средняя оценка в отзывах за полгода', { goods: true, one: true }),
+  M('reviews', 'Отзывы', 'Отзывов за полгода', 'n', 1, (t) => t.s?.reviews ?? null, '', { goods: true, one: true }),
   M('price', 'Цена', 'Цена сейчас', 'rub', 0, (t) => t.s?.price ?? null, '', { goods: true, one: true }),
   M('min', 'Цена', 'Минимальная цена', 'rub', 0, (t) => t.s?.min ?? null, '', { goods: true, one: true }),
   M('rival', 'Цена', 'Цена конкурента', 'rub', 0, (t) => t.s?.rival ?? null, '', { goods: true, one: true }),
@@ -278,7 +299,7 @@ export function table(A, range, view) {
     rows = rows.filter((r) => { const x = m.get(r.t); return x != null && (c.op === '<' ? x < c.v : x > c.v); });
   }
   const sum = rows.reduce((t, r) => add(t, r.t), zero());
-  if (!isTime(view.by)) sum.s = { ...snapshot(A, rows.flatMap((r) => skusOf(r.key))), price: null, min: null, rival: null };
+  if (!isTime(view.by)) sum.s = { ...snapshot(A, rows.flatMap((r) => skusOf(r.key))), price: null, min: null, rival: null, rating: null, reviews: null };
   const m = metric(view.sort), dir = view.dir === 'up' ? 1 : -1;
   rows.sort((a, b) => {
     if (!m) return (a.name < b.name ? -1 : a.name > b.name ? 1 : 0) * (view.sort === 'name' ? dir : 1);
@@ -297,7 +318,7 @@ export function byModel(A, { from, to }) {
     const r = A.by.get(sku), terms = r?.c.terms, cost = A.costAt(sku, d), tax = terms ? taxShare(terms.usn, terms.vat) : taxShare(A.settings.tax.usn, A.settings.tax.vat);
     for (const [m, b] of Object.entries(e.by || {})) {
       const t = out.get(m) || out.set(m, { got: 0, rev: 0, fee: 0, boost: 0, loss: 0, ship: 0, ads: 0, tax: 0, extra: 0, cogs: 0, profit: 0, known: 0, blind: 0, org: 0 }).get(m);
-      const x = { fee: b.fee, boost: b.boost, loss: b.loss, ship: b.ship, ads: (r?.p.fact?.showsRub || 0) * b.got, tax: b.rev * tax, extra: (terms?.extra || 0) * b.got };
+      const x = { fee: b.fee, boost: b.boost, loss: b.loss, ship: b.ship, ads: A.adsOf(sku, d) * b.got, tax: b.rev * tax, extra: (terms?.extra || 0) * b.got };
       t.got += b.got; t.rev += b.rev; t.org += b.org || 0;
       for (const k of Object.keys(x)) t[k] += x[k];
       const left = b.rev - Object.values(x).reduce((s, v) => s + v, 0);
@@ -340,6 +361,115 @@ export function supply(A) {
     };
   }).filter((x) => x.state);
 }
+
+// ---------- склад: свой учёт против Маркета ----------
+// Точка отсчёта – последняя инвентаризация товара: сколько было на полке на конец того дня. Дальше сами считаем:
+// плюс закупки, которые пришли позже, плюс приход и минус списания, минус штуки в заказах, оформленных позже (кроме отменённых до отправки),
+// плюс невыкупы и возвраты, которые уже забрали. Получается свободный остаток, его и сравниваем с тем, что показывает Маркет.
+export function ledger(A) {
+  const base = new Map(), by = (l) => { const m = new Map(); for (const x of l) (m.get(x.sku) || m.set(x.sku, []).get(x.sku)).push(x); return m; };
+  for (const r of A.stock) if (r.kind === 'count') { const was = base.get(r.sku); if (!was || r.date > was.date || (r.date === was.date && r.id > was.id)) base.set(r.sku, r); }
+  const moves = by(A.stock.filter((r) => r.kind !== 'count')), back = by(A.returns.filter((x) => x.st === 'PICKED').flatMap((x) => x.items.map((i) => ({ sku: i.sku, n: i.n, day: x.upd, order: x.order, made: x.made }))));
+  const ship = new Map();
+  const start = [...base.values()].reduce((m, r) => (r.date < m ? r.date : m), '9999');
+  for (const d of Object.keys(A.orders)) if (d > start) for (const [sku, o] of Object.entries(A.orders[d])) if (o.out && d > (base.get(sku)?.date || '9999')) ship.set(sku, (ship.get(sku) || 0) + o.out);
+  return A.rows.map(({ p }) => {
+    const b = base.get(p.sku), market = p.stock || 0, cost = A.costAt(p.sku, A.today);
+    if (!b) return { sku: p.sku, name: p.name, base: null, market, cost };
+    const sum = (l, f) => (l || []).filter((x) => f(x)).reduce((t, x) => t + (x.qty ?? x.n), 0), mine = moves.get(p.sku);
+    let came = 0;
+    for (const x of A.batches) { const at = x.arrives || x.date; if (at > b.date && at <= A.today) for (const i of x.items) if (i.sku === p.sku) came += i.qty; }
+    const extra = sum(mine, (x) => x.kind === 'in' && x.date > b.date), off = sum(mine, (x) => x.kind === 'out' && x.date > b.date), returned = sum(back.get(p.sku), (x) => x.day > b.date), out = ship.get(p.sku) || 0;
+    const left = b.qty + came + extra - off - out + returned, diff = market - left;
+    return { sku: p.sku, name: p.name, base: b.qty, date: b.date, came, extra, off, out, back: returned, left, market, diff, cost, value: cost ? left * cost : null, diffRub: cost ? diff * cost : null };
+  });
+}
+// Инвентаризация старше стольких дней – пора пересчитать
+export const COUNT_DAYS = 60;
+
+// Магазины кабинета показывают разный остаток одного и того же товара: там, где больше, можно продать лишнее
+export function stockGaps(A) {
+  if (A.settings.stockMode === 'sum') return [];
+  return A.rows.filter(({ p }) => p.stocks && Object.keys(p.stocks).length > 1).map(({ p }) => {
+    const l = A.shops.filter((x) => p.stocks[x.id] != null).map((x) => ({ name: x.name, n: p.stocks[x.id] })), max = Math.max(...l.map((x) => x.n)), over = max - (p.stock || 0);
+    return { sku: p.sku, name: p.name, shops: l, over };
+  }).filter((x) => x.over >= 2).sort((a, b) => b.over - a.over);
+}
+
+// ---------- месяцы: прибыль магазина и сверка с Маркетом ----------
+const MON = ['январ', 'феврал', 'март', 'апрел', 'ма', 'июн', 'июл', 'август', 'сентябр', 'октябр', 'ноябр', 'декабр'];
+// «Ноябрь 2026» → 2026-11, остальное (итоги, недели) → null
+export function monthKey(x) {
+  const m = String(x || '').trim().toLowerCase().match(/^([а-яё]+)\s+(\d{4})$/), i = m ? MON.findIndex((n, k) => (k === 4 ? /^ма[йя]$/.test(m[1]) : m[1].startsWith(n))) : -1;
+  return i < 0 ? null : `${m[2]}-${String(i + 1).padStart(2, '0')}`;
+}
+const monthEnd = (m) => addDays(`${addDays(`${m}-01`, 32).slice(0, 7)}-01`, -1);
+const nm = (x) => { const v = Number(String(x ?? '').replace(/\s/g, '').replace(',', '.')); return x == null || x === '' || !Number.isFinite(v) ? null : v; };
+export function months(A, count = 13) {
+  if (!A.firstDone) return [];
+  const out = [], ki = new Map((A.shop.months || []).map((r) => [monthKey(r.period), r]).filter((x) => x[0])), svcFrom = Object.keys(A.svc.days).sort()[0];
+  for (let m = A.yday.slice(0, 7), i = 0; i < count && monthEnd(m) >= A.firstDone; m = addDays(`${m}-01`, -1).slice(0, 7), i++) {
+    const from = `${m}-01`, end = monthEnd(m), to = end < A.yday ? end : A.yday, t = total(A, { from, to });
+    const known = !!svcFrom && svcFrom <= from, open = end > A.yday;
+    // первый месяц истории неполный: в нём доставляли и заказы, оформленные раньше
+    const short = A.firstDone > from || (A.firstOrders || A.firstDone) > addDays(from, -10);
+    // вернули после получения: у Маркета они остались в показателях месяца, у нас вычтены
+    const back = { n: 0, rev: 0, boost: 0 };
+    for (const d of listDays(from, to)) for (const e of Object.values(A.done[d] || {})) if (e.back) { back.n += e.back; back.rev += e.backRev || 0; back.boost += e.backBoost || 0; }
+    if (short && !t.got && out.length) continue; // история началась в последние дни месяца: показывать нечего
+    const g = new Map();
+    for (const d of listDays(from, to)) for (const [k, v] of Object.entries(A.svc.days[d] || {})) { const x = g.get(k) || g.set(k, [0, 0, 0]).get(k); v.forEach((n, j) => (x[j] += n)); }
+    const sheet = (f) => [...g].filter(([k]) => f(A.svc.sheets[k]?.kind, k)).map(([k, v]) => ({ id: k, name: A.svc.sheets[k]?.name || k, rub: r2(v[0] + v[1]), points: r2(v[1]), bonus: r2(v[2]) })), sum = (l) => l.reduce((s, x) => s + x.rub, 0);
+    const market = sheet((k) => k === 'store').filter((x) => x.rub), own = fixedOf(A.settings, m).map((x) => ({ id: x.id, name: x.name, rub: x.rub })), costs = sum(market) + sum(own);
+    const k = ki.get(m), check = [];
+    const put = (name, ours, theirs, src, f = 'rub', add = 0) => { if (theirs != null && ours != null) { const diff = ours + add - theirs; check.push({ name, ours: ours + add, theirs, src, f, diff, pct: theirs ? (diff / Math.abs(theirs)) * 100 : ours ? 100 : 0 }); } };
+    if (!short) {
+      if (k) { put('Выручка', t.rev, nm(k.gmv), 'ключевые показатели', 'rub', back.rev); put('Доставили, шт.', t.got, nm(k.orderItemsDelivered), 'ключевые показатели', 'n', back.n); put('Буст продаж', t.boost, nm(k.boost), 'ключевые показатели', 'rub', back.boost); }
+      if (known) { put('Услуги Маркета и невыкупы', t.fee + t.loss - back.boost, sum(sheet((x, id) => x === 'order' && id !== 'boost')), 'отчёт по услугам'); put('Буст показов', t.ads, sum(sheet((x) => x === 'ads')), 'отчёт по услугам'); }
+    }
+    // строка расходится, если разница заметна и в процентах, и в деньгах (штуки – если больше одной)
+    for (const c of check) c.bad = !open && Math.abs(c.pct) > 3 && Math.abs(c.diff) > (c.f === 'n' ? 1 : 500);
+    out.push({ m, from, to, open, short, t, market, own, costs, known, net: t.profit - costs, back, check, due: [] });
+  }
+  // месяц ещё идёт: что Маркет списал в прошлом, а в этом пока нет (менеджера списывают в последний день)
+  if (out[0]?.open && out[0].known && out[1]) out[0].due = out[1].market.filter((x) => x.id !== 'early_payout' && !out[0].market.some((y) => y.id === x.id)).map(({ name, rub }) => ({ name, rub }));
+  return out;
+}
+
+// ---------- ставка буста ----------
+// Маркет говорит, какую долю показов даёт ставка, а формулы – до какой ставки держится цель. Вместе это и есть совет.
+// Ставку из кабинета Маркет через API не отдаёт, поэтому сравниваем с тем, что реально списали в заказах (аукцион берёт не больше ставки).
+export const shareAt = (rec, b) => { const l = [[0, 0], ...(rec || [])].sort((x, y) => x[0] - y[0]); for (let i = 1; i < l.length; i++) if (b <= l[i][0]) return l[i - 1][1] + ((l[i][1] - l[i - 1][1]) * (b - l[i - 1][0])) / (l[i][0] - l[i - 1][0] || 1); return l.at(-1)[1]; };
+const down1 = (x) => Math.floor(x * 10 + 1e-6) / 10;
+export const BIDS = { off: ['Буст не окупается', 'bad'], down: ['Снизить ставку', 'warn'], up: ['Можно поднять ставку', 'good'], ok: ['Ставка в порядке', 'good'] };
+export function bidAdvice(A, sku) {
+  const r = A.by.get(sku), room = r?.c.cost ? boostRoom(r.p, r.c, r.p.price) : null;
+  if (room == null) return null;
+  const { p } = r, paid = p.fact?.bidSetPct ?? null, rec = p.bidRec || [], v = pace(A, sku), share = (b) => (rec.length ? Math.round(shareAt(rec, b)) : null);
+  const x = { sku, name: p.name, room, paid, now: paid == null ? null : share(paid), top: share(room), to: null, state: 'ok', text: '' };
+  const pct = (n) => `${String(Math.round(n * 10) / 10).replace('.', ',')}%`;
+  if (room <= 0) return paid > 0 || p.fact?.boostPct > 0 ? { ...x, state: 'off', to: 0, text: 'При нынешней цене цель не выполняется даже без буста: сначала цена, потом реклама' } : null;
+  if (paid != null && paid > room + 0.05) return { ...x, state: 'down', to: down1(room), text: `Списывают в среднем ${pct(paid)}, а цель держится до ${pct(room)}` };
+  const best = rec.filter(([b]) => b <= room).sort((a, b) => b[1] - a[1])[0];
+  if (best && p.stock > 0 && (!v || p.stock / v > 14) && best[0] > (paid ?? 0) + 1) return { ...x, state: 'up', to: best[0], text: `Цель держится до ${pct(room)}. Ставка ${pct(best[0])} даёт около ${best[1]}% показов${x.now != null ? `, сейчас около ${x.now}%` : ''}` };
+  return paid == null && !rec.length ? null : { ...x, text: `Цель держится до ${pct(room)}` };
+}
+
+// ---------- невыкупы и возвраты ----------
+export const RETURN_WHY = { BAD_QUALITY: 'брак', DOES_NOT_FIT: 'не подошёл', WRONG_ITEM: 'привезли не то', DAMAGE_DELIVERY: 'повредили в доставке', LOYALTY_FAIL: 'виновного не нашли', CONTENT_FAIL: 'ошибка в описании', DELIVERY_FAIL: 'не привезли', UNKNOWN: 'причина не указана' };
+export const RETURN_ST = { CREATED: 'оформлен', RECEIVED: 'принят у покупателя', IN_TRANSIT: 'едет назад', READY_FOR_PICKUP: 'можно забирать', PICKED: 'забрали', LOST: 'утерян', EXPIRED: 'покупатель не принёс', CANCELLED: 'отменён', NOT_IN_DEMAND: 'не забрали с почты', UTILIZED: 'утилизирован', PREPARED_FOR_UTILIZATION: 'готовят к утилизации', FULFILMENT_RECEIVED: 'на складе Маркета' };
+export function returnStats(A, { from, to }) {
+  const by = new Map(), why = new Map();
+  for (const x of A.returns) if (x.made >= from && x.made <= to) for (const i of x.items) {
+    const t = by.get(i.sku) || by.set(i.sku, { sku: i.sku, name: A.by.get(i.sku)?.p.name || i.sku, unbought: 0, returned: 0, why: {} }).get(i.sku);
+    if (x.type === 'RETURN') { t.returned += i.n; const w = i.why || 'UNKNOWN'; t.why[w] = (t.why[w] || 0) + i.n; why.set(w, (why.get(w) || 0) + i.n); } else t.unbought += i.n;
+  }
+  const g = group(A, 'sku', { from, to });
+  const list = [...by.values()].map((t) => ({ ...t, ordered: g.get(t.sku)?.ordered || 0, share: pc(t.unbought + t.returned, g.get(t.sku)?.ordered || 0) })).sort((a, b) => b.unbought + b.returned - a.unbought - a.returned);
+  return { list, why: [...why].sort((a, b) => b[1] - a[1]) };
+}
+// Что лежит в пункте выдачи и ждёт: не забрать вовремя – Маркет утилизирует или возьмёт за хранение
+export const toPickUp = (A) => A.returns.filter((x) => x.st === 'READY_FOR_PICKUP').sort((a, b) => ((a.till || '9') < (b.till || '9') ? -1 : 1));
 
 // ---------- отдача закупок ----------
 // Старые партии продаются первыми. Что продали до начала истории, выводим из остатка и дальнейших продаж.
@@ -434,9 +564,38 @@ export function priceMoves(A, { max = 14, least = 5 } = {}) {
 }
 export const MOVES = { better: ['Прибыль выросла', 'good'], worse: ['Прибыль упала', 'bad'], same: ['Почти без разницы', ''], few: ['Мало заказов для вывода', ''], early: ['Рано судить', ''], blind: ['Нет себестоимости', ''] };
 
+// ---------- здоровье самой Моржи ----------
+// Одно и то же видят владелец на «Обзоре» и ассистент в ai/health.json. level: 3 – срочно, 2 – надо сделать, 1 – к сведению. who – кто может починить.
+// exec – { keys, state, reviews } исполнителя (ассистенту их пересказывает выписка owner/exec.json), ship – месяцы, за которые есть акты СДЭК.
+export function problems({ status = {}, exec = {}, A = null, ship = null, till = null, now = new Date().toISOString() }) {
+  const out = [], T = new Date(Date.parse(now) + 3 * 3600e3).toISOString().slice(0, 10), hours = (iso) => (Date.parse(now) - Date.parse(iso)) / 3600e3, ru = (d) => d.split('-').reverse().join('.');
+  const put = (id, level, title, text, who = 'владелец', href) => out.push({ id, level, title, text, who, href }), P = status.parts || {};
+  const old = status.updated ? hours(status.updated) : null;
+  if (P.shops?.error && /ключ не подош/.test(P.shops.error)) put('key-read', 3, 'Ключ на чтение не работает', 'Маркет его не принял, данные не обновляются. Нужен новый ключ «все методы, только чтение» в секрете YM_KEY');
+  else if (old == null) put('data', 3, 'Данные ещё не собирались', 'Запустите сбор');
+  else if (old > 36) put('data', 3, `Данным ${Math.floor(old / 24)} дн.`, 'Сбор не проходит или не запускается');
+  for (const [k, p] of Object.entries(P)) if (p.error && k !== 'shops' && k !== 'key') { const stale = !p.ok || hours(p.ok) > 72; put(`part-${k}`, stale ? 2 : 1, `Не обновилось: ${p.title}`, `${p.error}${p.ok ? `. Данные от ${ru(p.ok.slice(0, 10))}` : ''}`, 'разработчик'); }
+  if (status.key && status.key.readOnly === false) put('key-wide', 2, 'Ключ на чтение умеет лишнее', 'Перевыпустите его с доступом «все методы, только чтение»');
+  for (const x of status.api?.soon || []) { const left = daysBetween(T, x.off); put(`api-${x.id}`, left < 45 ? 3 : 2, `Маркет отключит метод: ${x.title}`, `${left >= 0 ? `Перестанет работать ${ru(x.off)}` : `Отключён ${ru(x.off)}`}${x.instead ? `, замена – ${x.instead}` : ''}. Без правки кода эти данные пропадут`, 'разработчик'); }
+  const K = exec.keys;
+  if (K?.price?.set && !K.price.ok) put('key-price', 3, 'Ключ на смену цен не работает', K.price.error || 'Маркет его не принял');
+  else if (K && !K.price?.set) put('key-price', 1, 'Цены из Моржи пока не меняются', 'Не подключён ключ на смену цен');
+  if (exec.reviews?.on && K && !K.feedback?.ok) put('key-feedback', 3, 'Ответы на отзывы не работают', K.feedback?.error || 'Не подключён ключ для отзывов');
+  else if (exec.reviews?.on && exec.reviews.state?.ok === false) put('replies', 2, 'Ответы на отзывы остановились', exec.reviews.state.error || 'Последний запуск сорвался');
+  if (exec.state && exec.state.ok === false && !(K && !K.price?.ok)) put('exec', 2, 'Последняя смена цен сорвалась', exec.state.error || 'Причина в журнале');
+  if (till) { const d = daysBetween(T, till); if (d <= 14) put('token', d <= 3 ? 3 : 2, d < 0 ? 'Токен GitHub истёк' : `Токен GitHub истекает ${ru(till)}`, 'Выпустите новый и войдите заново'); }
+  const day0 = +T.slice(8), prev = addDays(`${T.slice(0, 7)}-01`, -1).slice(0, 7);
+  if (ship && day0 >= 5 && A) { const dbs = byModel(A, { from: `${prev}-01`, to: addDays(`${T.slice(0, 7)}-01`, -1) }).find((x) => x.m === 'DBS'); if (dbs?.got && !ship.includes(prev)) put('sdek', 2, `Нет акта СДЭК за ${prev.split('-').reverse().join('.')}`, `Доставлено по DBS ${dbs.got} шт., доставка не вычтена: прибыль завышена. Пришлите акт ассистенту`); }
+  if (day0 >= 12 && status.closing?.[prev] && !status.closing[prev].done) put('closing', 1, `Закрывающие документы за ${prev.split('-').reverse().join('.')} скачаны не все`, 'Маркет ещё готовит, Моржа докачает сама');
+  const min = status.actions;
+  if (min?.month === T.slice(0, 7) && min.minutes > 1500) put('minutes', 2, 'Заканчиваются бесплатные минуты GitHub', `За месяц ушло около ${min.minutes} из 2000. Когда кончатся, сбор встанет до следующего месяца`, 'разработчик');
+  for (const [id, q] of Object.entries(A?.shop.quality || {})) if (q.rating < 90) put(`quality-${id}`, q.rating < 70 ? 3 : 2, `Индекс качества ${q.rating} из 100`, `${A.shops.find((x) => String(x.id) === id)?.name || 'Магазин'}: при низком индексе Маркет ограничивает заказы`);
+  return out.sort((a, b) => b.level - a.level);
+}
+
 // ---------- что сделать ----------
 // sum – сколько рублей в месяц стоит вопрос, по нему и порядок
-export function todo(A, { open = 0, edits = null } = {}) {
+export function todo(A, { open = 0, edits = null, health = [] } = {}) {
   const R = period('30', A.today), g = group(A, 'sku', R), out = [], S = supply(A);
   const put = (id, level, skus, title, text, sum, href) => { if (skus.length || id === 'ask') out.push({ id, level, n: skus.length, skus, title, text, sum: sum || 0, href }); };
   const list = (f) => A.rows.filter(f).map((r) => r.p.sku), got = (s) => g.get(s)?.got || 0, sumOf = (a, f) => a.reduce((s, x) => s + f(x), 0);
@@ -454,6 +613,20 @@ export function todo(A, { open = 0, edits = null } = {}) {
   put('quarantine', 3, q, 'Цена в карантине', 'Товар скрыт, подтвердите цену в кабинете Маркета', 0, '#/goods');
   if (open) out.push({ id: 'ask', level: 2, n: open, skus: [], title: 'Ассистент предложил цены', text: 'Посмотрите и решите', sum: 0, href: '#/requests' });
   if (edits?.n) out.push({ id: 'edits', level: edits.big ? 3 : 1, n: edits.n, skus: [], title: edits.big ? 'Ассистент сильно поменял себестоимость' : 'Ассистент поменял данные', text: edits.big ? 'Проверьте и, если не согласны, верните' : 'Себестоимость, закупки или свои значения товара', sum: 0, href: '#/requests' });
+  // то, что касается не товаров, а самой Моржи: сбор упал, ключ отозвали
+  for (const h of health) out.push({ id: `h-${h.id}`, level: h.level, n: 1, skus: [], title: h.title, text: h.text, sum: 0, href: h.href || '#/settings' });
+  const gaps = stockGaps(A);
+  put('gap', 2, gaps.map((x) => x.sku), 'Остатки в магазинах расходятся', 'В одном магазине показано больше, чем в другом: можно продать то, чего нет', 0, '#/stock');
+  const led = ledger(A).filter((x) => x.base != null && Math.abs(x.diff) >= 1);
+  put('ledger', 2, led.filter((x) => Math.abs(x.diff) >= 2 || x.left < 0).map((x) => x.sku), 'Склад не сходится с Маркетом', 'Пересчитайте на полке или поправьте остаток в кабинете', 0, '#/stock');
+  const early = Object.entries(A.svc.days).filter(([d, l]) => d >= addDays(A.today, -30) && l.early_payout?.[0] > 0).map(([, l]) => l.early_payout[0]), fast = sumOf(early, (x) => x);
+  if (fast >= 500) out.push({ id: 'payout', level: 2, n: early.length, skus: [], title: 'Досрочные выплаты съедают прибыль', text: `За 30 дней Маркет взял ${rub(fast)} за то, что деньги забрали раньше срока. Дождаться обычной выплаты дешевле`, sum: fast, href: '#/a/months' });
+  const pick = toPickUp(A);
+  if (pick.length) out.push({ id: 'pick', level: pick.some((x) => x.till && x.till <= addDays(A.today, 3)) ? 3 : 2, n: pick.length, skus: [], title: 'Забрать невыкупы и возвраты', text: `Лежат в пункте выдачи${pick[0].till ? `, первый до ${pick[0].till.split('-').reverse().join('.')}` : ''}`, sum: 0, href: '#/stock' });
+  const bad = (A.reviews.last || []).filter((x) => x.rating <= 3 && !x.answered && x.at >= addDays(A.today, -30));
+  if (bad.length) out.push({ id: 'reviews', level: 2, n: bad.length, skus: [...new Set(bad.map((x) => x.sku))].filter((s) => A.by.has(s)), title: 'Плохие отзывы без ответа', text: 'Ответьте в кабинете: на оценки ниже пяти Моржа сама не отвечает', sum: 0, href: '#/a/reviews' });
+  const bids = A.rows.map((r) => bidAdvice(A, r.p.sku)).filter((x) => x?.state === 'down');
+  put('bids', 2, bids.map((x) => x.sku), 'Ставка буста выше, чем держит цель', 'Снизьте ставку в кабинете или поднимите цену', 0, '#/a/ads');
   const up = list((r) => r.a.level === 2 && r.a.action === 'raise');
   put('up', 2, up, 'Можно поднять цену', 'Вы останетесь не дороже конкурентов', sumOf(up, (s) => { const { c, a } = A.by.get(s); const u = unitAt(A, s, a.price); return Math.max(0, (u?.profit || 0) - c.now.profit) * got(s); }), '#/goods/do');
   const dead = S.filter((x) => x.state === 'dead' && x.frozen > 0);
@@ -478,18 +651,27 @@ export function aiAnalytics(A, now) {
   const st = new Map(supply(A).map((x) => [x.sku, x])), ad = new Map(adsList(A, R30).map((x) => [x.sku, x])), weak = new Map(weakSpots(A, R30).map((x) => [x.sku, x]));
   const first = [A.first, addDays(A.today, -180)].filter(Boolean).sort().at(-1), time = METRICS.filter((m) => !m.goods);
   const days = A.first ? [...group(A, 'day', { from: first, to: A.yday })] : [];
+  const L = ledger(A), rs = returnStats(A, period('90', A.today));
   return {
+    months: { 'обновлено': now, 'что_это': 'Прибыль магазина по месяцам: прибыль с продаж минус то, что Маркет берёт с магазина целиком (подписка, менеджер, досрочные выплаты), минус постоянные расходы из настроек. ещё_спишут – что Маркет в прошлом месяце списал, а в этом пока нет: в прибыли его ещё не хватает. Сверка – наши суммы против отчётов Маркета, расходится больше 3% и 500 ₽ – отмечено.', 'месяцы': months(A).map((x) => ({
+      'месяц': x.m, 'не_закончен': x.open, 'данные_не_за_весь_месяц': x.short, 'выручка': Math.round(x.t.rev), 'доставлено_шт': x.t.got, 'прибыль_с_продаж': Math.round(x.t.profit), 'маржа_процент': round(pc(x.t.profit, x.t.known), 'pct'), 'доставка_DBS_учтена': Math.round(x.t.ship),
+      'маркет_с_магазина': x.known ? x.market.map((y) => ({ 'за_что': y.name, 'руб': y.rub })) : null, ...(x.due.length ? { 'ещё_спишут': x.due.map((y) => ({ 'за_что': y.name, 'руб': y.rub })) } : {}), 'постоянные_расходы': x.own.map((y) => ({ 'за_что': y.name, 'руб': y.rub })), 'прибыль_магазина': x.known ? Math.round(x.net) : null,
+      'сверка': x.check.map((c) => ({ 'что': c.name, 'в_морже': r2(c.ours), 'у_маркета': r2(c.theirs), 'разница_процент': round(c.pct, 'pct'), 'откуда': c.src, 'расходится': c.bad })), ...(x.back.n ? { 'вернули_после_получения': { 'штук': x.back.n, 'руб': Math.round(x.back.rev), 'зачем': 'в сверке прибавлены: Маркет оставляет их в показателях месяца; из прибыли вычтены' } } : {}),
+    })) },
+    stock: { 'обновлено': now, 'что_это': 'Склад: свой учёт от последней инвентаризации против остатка на Маркете. Нет инвентаризации – сравнивать не с чем.', 'инвентаризации_нет_у_товаров': L.filter((x) => x.base == null).length, 'товары': L.filter((x) => x.base != null).map((x) => ({ sku: x.sku, 'инвентаризация': x.date, 'было': x.base, 'пришло_закупок': x.came, 'приход_прочий': x.extra, 'списали': x.off, 'ушло_в_заказах': x.out, 'вернулось': x.back, 'должно_быть': x.left, 'на_маркете': x.market, 'расхождение': x.diff })),
+      'магазины_показывают_разное': stockGaps(A).map((x) => ({ sku: x.sku, 'остатки': Object.fromEntries(x.shops.map((y) => [y.name, y.n])) })), 'забрать_из_пункта_выдачи': toPickUp(A).map((x) => ({ 'заказ': x.order, 'до': x.till, 'товары': x.items.map((i) => ({ sku: i.sku, 'шт': i.n })) })) },
     overview: {
       'обновлено': now, 'история_продаж_с': A.first, 'деньги_по_дню_доставки_с': A.firstDone, 'история_цен_и_остатков_с': Object.keys(A.hist).sort()[0] || null,
       'периоды': { '7_дней': per('7'), '30_дней': per('30'), '90_дней': per('90') },
       'что_сделать': todo(A).map((x) => ({ 'вопрос': x.title, 'что_делать': x.text, 'цена_вопроса_руб_в_месяц': Math.round(x.sum) || null, sku: x.skus.slice(0, 50), 'всего_товаров': x.n })),
       ...Object.fromEntries([['бренды_30_дней', 'brand', 'бренд'], ['категории_30_дней', 'category', 'категория']].map(([k, by, n]) => [k, table(A, R30, { by, sort: 'profit', conds: [] }).rows.map((r) => ({ [n]: r.name, 'товаров': r.t.s.n, ...Object.fromEntries(['profit', 'rev', 'margin', 'roi', 'ordered', 'buyout', 'drr', 'frozen'].map((id) => [head(metric(id)), round(metric(id).get(r.t), metric(id).f)])) }))])),
+      'невыкупы_и_возвраты_90_дней': rs.list.slice(0, 40).map((x) => ({ sku: x.sku, 'заказали': x.ordered, 'не_выкупили': x.unbought, 'вернули': x.returned, 'доля_процент': round(x.share, 'pct'), 'причины_возвратов': Object.fromEntries(Object.entries(x.why).map(([k, n]) => [RETURN_WHY[k] || k, n])) })),
       'закупки': paybacks(A).map((b) => ({ 'партия': b.name || b.id, 'пришла': b.at, 'в_пути': b.waiting, 'вложено_руб': Math.round(b.invested), 'штук': b.qty, 'продано': Math.round(b.sold), 'вернулось_руб': Math.round(b.back), 'итог_если_продать_остаток_руб': round(b.end), 'дней_до_окупаемости': b.days ?? null, 'грубая_оценка': !!b.rough })),
       'смены_цен': priceMoves(A).slice(0, 60).map((x) => ({ sku: x.sku, 'день': x.day, 'было': x.from, 'стало': x.to, 'дней_сравнения': x.days, 'заказов_в_день_до': round(x.before?.perDay, 'n1'), 'заказов_в_день_после': round(x.after?.perDay, 'n1'), 'заказы_остального_магазина_изменились_на_%': round(x.shop, 'pct'), 'прибыль_в_день_изменилась_на_руб': round(x.gain), 'вывод': MOVES[x.state][0], 'разница_в_заказах_может_быть_случайной': x.noise ?? null })),
     },
     products: csv([
-      ['sku', 'Название', 'Бренд', 'Категория', 'Класс ABC', ...m30.map(head), 'Прибыль за прошлые 30 дней, руб', 'Заказали за прошлые 30 дней, шт.', 'Запас', 'Едет, шт.', 'Заказать до', 'Сколько заказать, шт.', 'Реклама: вывод', 'Слабое место воронки'],
-      ...goods.rows.map((r) => { const s = st.get(r.key); return [r.key, r.name, A.brands.get(r.key), A.by.get(r.key)?.p.category || '', abcs.get(r.key) || '', ...m30.map((m) => round(m.get(r.t), m.f)), r.was ? round(metric('profit').get(r.was)) : null, r.was?.ordered ?? null, s ? STOCK[s.state][0] : '', s?.coming || 0, s?.orderBy || '', s?.need || 0, ad.has(r.key) ? ADS[ad.get(r.key).state][0] : '', weak.get(r.key)?.title || '']; }),
+      ['sku', 'Название', 'Бренд', 'Категория', 'Класс ABC', ...m30.map(head), 'Прибыль за прошлые 30 дней, руб', 'Заказали за прошлые 30 дней, шт.', 'Запас', 'Едет, шт.', 'Заказать до', 'Сколько заказать, шт.', 'Реклама: вывод', 'Слабое место воронки', 'Ставка буста: совет', 'Ставка буста: до какой, %', 'Ставка буста: почему'],
+      ...goods.rows.map((r) => { const s = st.get(r.key); return [r.key, r.name, A.brands.get(r.key), A.by.get(r.key)?.p.category || '', abcs.get(r.key) || '', ...m30.map((m) => round(m.get(r.t), m.f)), r.was ? round(metric('profit').get(r.was)) : null, r.was?.ordered ?? null, s ? STOCK[s.state][0] : '', s?.coming || 0, s?.orderBy || '', s?.need || 0, ad.has(r.key) ? ADS[ad.get(r.key).state][0] : '', weak.get(r.key)?.title || '', ...((b) => [b ? BIDS[b.state][0] : '', b?.to ?? null, b?.text || ''])(bidAdvice(A, r.key))]; }),
     ]),
     days: csv([['День', ...time.map(head)], ...days.map(([d, t]) => [d, ...time.map((m) => round(m.get(t), m.f))])]),
   };

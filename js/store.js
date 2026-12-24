@@ -1,5 +1,5 @@
 // Данные: живое хранилище в двух приватных репах или демо в памяти. Оба с одинаковыми методами.
-import { DEFAULT_LIMITS, DEFAULT_SETTINGS, attachVerified, putChanges } from './core.js';
+import { DEFAULT_LIMITS, DEFAULT_SETTINGS, EDIT_FILE, attachVerified, editState, putChanges } from './core.js';
 import { Repo } from './gh.js';
 import { addDays, today } from './ui.js';
 
@@ -41,13 +41,18 @@ export class Live {
     await this.check();
     const D = (p) => this.data.getJSON(p).then((r) => r?.data ?? null);
     const E = (p) => this.exec.getJSON(p).then((r) => r?.data ?? null);
-    this.months = new Set(lastMonths(4));
-    const [cat, status, shop, h, settings, batches, limits, decisions, state, journal, plist, rlist, elist, elog, rcfg, rstate, rlog] = await Promise.all([
+    // истории хватает за четыре месяца; если инвентаризация была раньше – грузим с её месяца, иначе расход по складу не посчитать
+    const stock = (await E('stock.json'))?.stock || [], last = new Map();
+    for (const r of stock) if (r.kind === 'count' && !(last.get(r.sku) > r.date)) last.set(r.sku, r.date);
+    const old = [...last.values()].sort()[0]?.slice(0, 7), want = lastMonths(4);
+    this.months = new Set(old && old < want[0] ? lastMonths(14).filter((m) => m >= old) : want);
+    const [cat, status, shop, h, settings, batches, limits, decisions, state, journal, plist, rlist, elist, elog, rcfg, rstate, rlog, returns, reviews, keys, robot, mirror] = await Promise.all([
       D('market/products.json'), D('status.json'), D('market/shop.json'), this.days([...this.months]),
       E('settings.json'), E('batches.json'), E('limits.json'), E('decisions.json'), E('state.json'),
       Promise.all(lastMonths(3).map((m) => E(`journal/${m}.json`))), this.data.list('proposals'), this.data.list('research').catch(() => []),
       this.data.list('edits').catch(() => []), E('edits.json'),
       E('reviews.json'), E('replies/state.json'), Promise.all(lastMonths(2).map((m) => E(`replies/${m}.json`))),
+      D('market/returns.json'), D('market/reviews.json'), E('keys.json'), D('ai/robot.json'), D('owner/exec.json'),
     ]);
     // правки ассистента: читаем только те, которых ещё нет в журнале (имя файла = id правки)
     const known = new Set((elog?.edits || []).map((e) => e.id));
@@ -67,14 +72,37 @@ export class Live {
       settings: { ...DEFAULT_SETTINGS, ...settings }, batches: batches?.batches || [], limits: { ...DEFAULT_LIMITS, ...limits },
       decisions: decisions?.decisions || {}, state, journal: entries, edits, editLog: elog?.edits || [],
       reviews: { cfg: rcfg || {}, state: rstate, log: rlog.flatMap((j) => j?.entries || []) },
+      stock, returns: returns?.returns || [], feedback: reviews || { skus: {}, last: [] }, keys, robot: robot?.log || [], mirror,
     };
   }
+
+  // Ассистент не видит репу исполнителя. Кладём ему короткую выписку: живы ли ключи, чем кончились смены цен, включены ли ответы.
+  // Пишем, только когда что-то поменялось. Самих ключей здесь нет и быть не может: интерфейс их не знает.
+  async share(db) {
+    const c = db.reviews.cfg, x = {
+      keys: db.keys || null, state: db.state || null, reviews: { on: !!c.on, since: c.since || null, set: c.active?.v || null, draft: !!c.draft, state: db.reviews.state ? { at: db.reviews.state.at, ok: db.reviews.state.ok, error: db.reviews.state.error || null, note: db.reviews.state.note || null } : null },
+      journal: [...db.journal].sort((a, b) => (a.at < b.at ? 1 : -1)).slice(0, 30).map((e) => ({ at: e.at, kind: e.kind, proposal: e.proposal || null, error: e.error || undefined, items: e.items.map((i) => ({ sku: i.sku, from: i.from, to: i.to, result: i.result, ...(i.why ? { why: i.why } : {}) })) })),
+    };
+    const cut = (y) => { const { at, ...z } = y || {}; if (z.reviews?.state) z.reviews = { ...z.reviews, state: { ...z.reviews.state, at: null } }; return JSON.stringify(z); };
+    if (cut(db.mirror) === cut(JSON.parse(JSON.stringify(x)))) return false;
+    await this.data.mutateJSON('owner/exec.json', () => ({ at: new Date().toISOString(), ...x }), 'Выписка исполнителя для ассистента [skip ci]', {});
+    return true;
+  }
+
+  // Проверить ключи Маркета: файл запускает проверку у исполнителя, ответ – keys.json
+  async checkKeys() {
+    const at = new Date().toISOString();
+    await this.exec.mutateJSON('check.json', () => ({ at, by: this.by }), 'Проверка ключей', {});
+    return at;
+  }
+  async keys() { return (await this.exec.getJSON('keys.json'))?.data || null; }
 
   // История по дням: файл на месяц, грузим только нужные месяцы
   async days(months) {
     const get = async (dir) => Object.assign({}, ...(await Promise.all(months.map((m) => this.data.getJSON(`market/${dir}/${m}.json`)))).map((x) => x?.data.days || {}));
-    const [hist, sales, orders, done] = await Promise.all([get('hist'), get('sales'), get('orders'), get('done')]);
-    return { hist, sales, orders, done };
+    const svcOf = async () => { const l = (await Promise.all(months.map((m) => this.data.getJSON(`market/svc/${m}.json`)))).map((x) => x?.data || {}); return { days: Object.assign({}, ...l.map((x) => x.days || {})), sheets: Object.assign({}, ...l.map((x) => x.sheets || {})) }; };
+    const [hist, sales, orders, done, svc] = await Promise.all([get('hist'), get('sales'), get('orders'), get('done'), svcOf()]);
+    return { hist, sales, orders, done, svc };
   }
   // Догрузить историю с указанного дня. null – всё уже есть.
   async more(from) {
@@ -102,20 +130,22 @@ export class Live {
     return this.putEdits(entries, 'after', 'applied', at);
   }
   async putEdits(entries, way, state, at) {
-    const changes = entries.flatMap((e) => (way === 'after' ? e.changes : [...e.changes].reverse()));
-    const ids = new Set(entries.map((e) => e.id)), msg = state === 'reverted' ? 'Правка ассистента отменена' : 'Правки ассистента';
-    let batches = null, settings = null;
-    if (changes.some((c) => c.type === 'batch')) batches = (await this.owner('batches.json', (s) => ({ batches: putChanges(DEFAULT_SETTINGS, s.batches || [], changes.filter((c) => c.type === 'batch'), way).batches }), { batches: [] }, msg, true)).batches;
-    if (changes.some((c) => c.type === 'sku')) settings = await this.owner('settings.json', (s) => putChanges({ ...DEFAULT_SETTINGS, ...s }, [], changes.filter((c) => c.type === 'sku'), way).settings, {}, msg, true);
+    const all = entries.flatMap((e) => (way === 'after' ? e.changes : [...e.changes].reverse()).map((c) => ({ ...c, at })));
+    const ids = new Set(entries.map((e) => e.id)), msg = state === 'reverted' ? 'Правка ассистента отменена' : 'Правки ассистента', of = (f) => all.filter((c) => EDIT_FILE[c.type] === f), out = {};
+    const put = (f, x) => putChanges(editState({ [f]: x }), of(f), way)[f];
+    for (const f of ['batches', 'stock']) if (of(f).length) out[f] = (await this.owner(`${f}.json`, (s) => ({ [f]: put(f, s[f]) }), { [f]: [] }, msg, true))[f];
+    for (const f of ['settings', 'limits']) if (of(f).length) out[f] = await this.owner(`${f}.json`, (s) => put(f, s), {}, msg, true);
+    if (of('reviews').length) out.reviews = await this.saveReviews((s) => put('reviews', s));
     // журнал – последним и с пересчётом сводки только при отмене: при применении сводка уже их учла
     const log = await this.owner('edits.json', (s) => ({ edits: (s.edits || []).map((e) => (ids.has(e.id) ? { ...e, state, ...(state === 'reverted' ? { revertedAt: at } : { at }) } : e)) }), { edits: [] }, msg, state !== 'reverted');
-    return { batches, settings, log: log.edits };
+    return { ...out, log: log.edits };
   }
   revertEdit(entry) { return this.putEdits([entry], 'before', 'reverted', new Date().toISOString()); }
   async seenEdits(ids) { const set = new Set(ids); return (await this.owner('edits.json', (s) => ({ edits: (s.edits || []).map((e) => (set.has(e.id) ? { ...e, seen: true } : e)) }), { edits: [] }, 'Правки ассистента просмотрены', true)).edits; }
   saveSettings(fn) { return this.owner('settings.json', (s) => fn({ ...DEFAULT_SETTINGS, ...s }), {}, 'Настройки расчёта'); }
   saveLimits(fn) { return this.owner('limits.json', (s) => fn({ ...DEFAULT_LIMITS, ...s }), {}, 'Лимиты смены цен'); }
   async saveBatches(fn) { return (await this.owner('batches.json', (s) => ({ batches: fn(s.batches || []) }), { batches: [] }, 'Закупки')).batches; }
+  async saveStock(fn) { return (await this.owner('stock.json', (s) => ({ stock: fn(s.stock || []) }), { stock: [] }, 'Склад')).stock; }
   // Ответы на отзывы: только у исполнителя, ассистенту копия не нужна
   async saveReviews(fn) { return (await this.exec.mutateJSON('reviews.json', fn, 'Ответы на отзывы', {})).data; }
   async decide(id, d) { return (await this.owner('decisions.json', (s) => ({ decisions: { ...s.decisions, [id]: d } }), { decisions: {} }, 'Решение по заявке')).decisions; }

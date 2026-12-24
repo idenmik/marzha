@@ -6,14 +6,14 @@ import { Demo } from '../js/demo.js';
 import { today } from '../js/ui.js';
 
 test('демо заполнено: есть что показать в каждом разделе, и цифры правдоподобны', async () => {
-  const db = await new Demo().load(), rows = computeAll(db.products, db), a = A.prepare({ ...db, rows, today: today() }), R = A.period('30', today());
+  const db = await new Demo().load(), rows = computeAll(db.products, db), a = A.prepare({ ...db, rows, reviews: db.feedback, shops: db.meta.shops, today: today() }), R = A.period('30', today());
   for (const b of db.batches) assert.deepEqual(batchErrors(b), [], b.name);
   for (const p of db.proposals) assert.deepEqual(parseProposal(p.data).errors, []);
   const t = A.total(a, R), m = A.metric('margin').get(t);
   assert.ok(m > 5 && m < 35, `маржа ${m}`);
   assert.ok(A.canCompare(a, A.period('90', today())), 'хватает истории на 90 дней с прошлым периодом');
   const ids = A.todo(a, { open: 1 }).map((x) => x.id).sort();
-  assert.deepEqual(ids, ['ads', 'ask', 'cost', 'dead', 'late', 'loss', 'low', 'none', 'quarantine', 'up']);
+  assert.deepEqual(ids, ['ads', 'ask', 'bids', 'cost', 'dead', 'gap', 'late', 'ledger', 'loss', 'low', 'none', 'pick', 'quarantine', 'reviews', 'up']);
   assert.deepEqual([...new Set(A.supply(a).map((x) => x.state))].sort(), ['dead', 'late', 'none', 'ok', 'over', 'soon']);
   const pay = A.paybacks(a);
   assert.ok(pay.some((b) => b.waiting) && pay.some((b) => b.days === 0) && pay.some((b) => b.days > 0) && pay.some((b) => b.end < 0), 'партии всех видов');
@@ -21,5 +21,10 @@ test('демо заполнено: есть что показать в кажд�
   assert.ok(A.weakSpots(a, R).length >= 3 && new Set(A.adsList(a, R).map((x) => x.state)).size >= 4);
   assert.deepEqual([...new Set(db.journal.flatMap((j) => j.items.map((i) => i.result)))].sort(), ['applied', 'quarantine', 'rejected']);
   for (const l of [db.shop.weeks, db.shop.months, db.shop.geo]) assert.ok(l.length >= 6);
+  const m1 = A.months(a);
+  assert.ok(m1.length >= 5 && m1.slice(1, -1).every((x) => x.known && x.check.length === 5 && !x.check.some((c) => c.bad)), JSON.stringify(m1.map((x) => [x.m, x.check.filter((c) => c.bad)])));
+  assert.ok(m1[1].net < m1[1].t.profit, 'постоянные расходы вычтены');
+  const L = A.ledger(a).filter((x) => x.base != null);
+  assert.ok(L.length >= 20 && L.filter((x) => !x.diff).length > L.length / 2, `склад в основном сходится: ${L.filter((x) => x.diff).length} из ${L.length}`);
   assert.ok(!/NaN|undefined|Infinity/.test(JSON.stringify(A.aiAnalytics(a, 'x'))));
 });

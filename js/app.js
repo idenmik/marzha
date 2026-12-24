@@ -1,5 +1,5 @@
 // Состояние, переходы и действия.
-import { applyEdits, batchErrors, changedSince, computeAll, editImpact, num, reviewSet } from './core.js';
+import { applyEdits, batchErrors, changedSince, cleanFixed, cleanStock, computeAll, editImpact, editState, num, reviewSet } from './core.js';
 import * as AN from './analytics.js';
 import * as AV from './aviews.js';
 import { hover, hoverMap } from './charts.js';
@@ -9,6 +9,7 @@ import { inStock, remember, saved } from './instock.js';
 import { place } from './ruler.js';
 import { Live, newId } from './store.js';
 import { $, $$, addDays, ask, closeSheet, date, n0, openSheet, plural, rub, toast, today } from './ui.js';
+import { retext } from './texts.js';
 import * as vault from './vault.js';
 import * as V from './views.js';
 import { makeXlsx } from './xlsx.js';
@@ -20,24 +21,28 @@ let store = null;
 function recompute() {
   S.rows = computeAll(S.db.products, { settings: S.db.settings, batches: S.db.batches });
   S.by = new Map(S.rows.map((r) => [r.p.sku, r]));
-  S.full = AN.prepare({ rows: S.rows, sales: S.db.sales, orders: S.db.orders, done: S.db.done, hist: S.db.hist, settings: S.db.settings, batches: S.db.batches, today: today() });
+  S.full = AN.prepare({ rows: S.rows, sales: S.db.sales, orders: S.db.orders, done: S.db.done, hist: S.db.hist, settings: S.db.settings, batches: S.db.batches, svc: S.db.svc, shop: S.db.shop, returns: S.db.returns, reviews: S.db.feedback, stock: S.db.stock, shops: S.db.meta.shops, today: today() });
   S.an = S.live ? inStock(S.full) : S.full;
   S.range = AN.period(S.range.id, today(), S.custom);
 }
 
-// Правки ассистента: сводка их уже учла, а подлинник у исполнителя меняем здесь, при открытии Маржи
+// Правки ассистента: сводка их уже учла, а подлинник у исполнителя меняем здесь, при открытии Моржи
+const now = () => editState({ settings: S.db.settings, batches: S.db.batches, limits: S.db.limits, stock: S.db.stock, reviews: S.db.reviews?.cfg });
+function take(r) {
+  if (r.settings) S.db.settings = { ...S.db.settings, ...r.settings };
+  for (const k of ['batches', 'stock', 'limits']) if (r[k]) S.db[k] = r[k];
+  if (r.reviews) S.db.reviews = { ...S.db.reviews, cfg: r.reviews };
+  S.db.editLog = r.log;
+}
 async function syncEdits() {
   const log = S.db.editLog || [], stuck = log.filter((e) => e.state === 'applying');
-  const fresh = applyEdits(S.db.settings, S.db.batches, S.db.edits || [], new Set(log.map((e) => e.id)));
+  const before = now(), fresh = applyEdits(before, S.db.edits || [], new Set(log.map((e) => e.id)));
   if (!stuck.length && !fresh.applied.length) return 0;
-  const before = { settings: S.db.settings, batches: S.db.batches }, after = { settings: fresh.settings, batches: fresh.batches };
-  const entries = fresh.applied.map((e) => ({ ...e, impact: editImpact(S.db.products, before, after, e.changes) }));
+  const entries = fresh.applied.map((e) => ({ ...e, impact: editImpact(S.db.products, before, fresh.state, e.changes) }));
   try {
     const r = stuck.length ? await store.putEdits(stuck, 'after', 'applied', new Date().toISOString()) : null;
-    const x = entries.length ? await store.applyEdits(entries) : r;
-    if (x.settings) S.db.settings = { ...S.db.settings, ...x.settings };
-    if (x.batches) S.db.batches = x.batches;
-    S.db.editLog = x.log;
+    if (r) take(r);
+    if (entries.length) take(await store.applyEdits(entries));
     return entries.length + stuck.length;
   } catch (e) { toast(`Правки ассистента не применились: ${say(e)}. Попробую при следующем открытии`, 'bad'); return 0; }
 }
@@ -55,6 +60,7 @@ async function enter(st, { demo = false, conn = null } = {}) {
   document.body.classList.add('in');
   draw();
   touch();
+  store.share?.(S.db).catch(() => {}); // выписка для ассистента, без неё всё работает
 }
 
 async function refresh(quiet) {
@@ -84,7 +90,7 @@ function touch() {
   if (S.db && !S.demo) idle = setTimeout(() => leave(), 20 * 60000);
 }
 function leave() {
-  store = null; S.db = null; S.cart.clear(); S.trial = S.batch = S.rvDraft = null;
+  store = null; S.db = null; S.cart.clear(); S.trial = S.batch = S.rvDraft = S.fixed = S.op = null;
   closeSheet();
   document.body.classList.remove('in');
   bar();
@@ -98,7 +104,7 @@ function gate() {
 }
 
 // ---------- отрисовка ----------
-const TITLES = { '': 'Обзор', goods: 'Товары', a: 'Аналитика', batches: 'Закупки', requests: 'Заявки', settings: 'Настройки' };
+const TITLES = { '': 'Обзор', goods: 'Товары', a: 'Аналитика', batches: 'Закупки', stock: 'Склад', requests: 'Заявки', settings: 'Настройки' };
 const route = () => location.hash.replace(/^#\/?/, '').split('/');
 
 function draw({ keep } = {}) {
@@ -108,14 +114,16 @@ function draw({ keep } = {}) {
   let sku = null;
   try { sku = page === 'p' ? decodeURIComponent(arg || '') : null; } catch { sku = ''; }
   const el = $('#view');
-  el.innerHTML = page === 'p' ? V.product(S, sku) : page === 'batches' ? V.batches(S) : page === 'a' ? AV.analytics(S, arg, () => V.shop(S)) : page === 'requests' ? V.requests(S) : page === 'settings' ? V.settings(S) : page === 'goods' ? V.products(S) : AV.overview(S, open);
+  el.innerHTML = page === 'p' ? V.product(S, sku) : page === 'batches' ? V.batches(S) : page === 'stock' ? V.stock(S) : page === 'a' ? AV.analytics(S, arg, () => V.shop(S)) : page === 'requests' ? V.requests(S) : page === 'settings' ? V.settings(S) : page === 'goods' ? V.products(S) : AV.overview(S, open);
   after(el, sku);
+  retext(document.body, S.db.settings.texts);
   document.title = `${page === 'p' ? S.by.get(sku)?.p.name || 'Товар' : TITLES[page] || 'Обзор'} – Моржа`;
   for (const a of $$('nav a')) { if (a.getAttribute('href') === `#/${page === 'p' ? 'goods' : TITLES[page] ? page : ''}`) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); }
   $('#badge').textContent = open || '';
   $('#badge').hidden = !open;
   $('#fresh').innerHTML = fresh();
   bar();
+  if (page === 'a' && arg === 'months') year();
   scrollTo(0, keep ? y : 0);
 }
 
@@ -132,14 +140,29 @@ function after(el, sku) {
 }
 const retable = () => { const t = $('#tbl'); if (t) { t.innerHTML = AV.tableBody(S); after(t); } };
 
+// Догрузить историю с указанного дня. true – что-то пришло
+async function pull(from) {
+  const h = await store.more(from);
+  if (!h || !S.db) return false;
+  for (const k of ['sales', 'orders', 'done', 'hist']) S.db[k] = { ...h[k], ...S.db[k] };
+  if (h.svc) S.db.svc = { days: { ...h.svc.days, ...S.db.svc?.days }, sheets: { ...h.svc.sheets, ...S.db.svc?.sheets } };
+  return true;
+}
+// Разделу «Месяцы» нужен год: догружаем, только когда его открыли
+let yearFor = null;
+async function year() {
+  if (yearFor === S.db || !store) return;
+  yearFor = S.db;
+  try { if (await pull(addDays(today(), -395))) { recompute(); if (route()[0] === 'a' && route()[1] === 'months') draw({ keep: true }); } } catch (e) { yearFor = null; toast(say(e), 'bad'); }
+}
+
 // Период шире загруженной истории – догружаем месяцы
 async function setRange(id, custom) {
   const R = AN.period(id, today(), custom);
   S.custom = custom || S.custom;
   document.body.classList.add('saving');
   try {
-    const h = await store.more(R.prev.from);
-    if (h) { for (const k of ['sales', 'orders', 'done', 'hist']) S.db[k] = { ...h[k], ...S.db[k] }; S.range = R; recompute(); }
+    if (await pull(R.prev.from)) { S.range = R; recompute(); }
     S.range = R;
   } finally { document.body.classList.remove('saving'); }
   S.limit = 60;
@@ -271,11 +294,38 @@ const acts = {
   'edit-undo': async (d) => {
     const e = S.db.editLog.find((x) => x.id === d.id);
     if (!e) return;
-    const late = changedSince(S.db.settings, S.db.batches, e.changes);
-    if (!(await ask('Вернуть как было до правки ассистента?', { text: late.length ? `После правки это уже меняли (${late.length} ${plural(late.length, 'значение', 'значения', 'значений')}). Вернуть всё равно?` : 'Себестоимость и минимальные цены пересчитаются.', yes: 'Вернуть' }))) return;
-    await save(async () => { const r = await store.revertEdit(e); if (r.settings) S.db.settings = { ...S.db.settings, ...r.settings }; if (r.batches) S.db.batches = r.batches; S.db.editLog = r.log; }, 'Вернул как было');
+    const late = changedSince(now(), e.changes);
+    if (!(await ask('Вернуть как было до правки ассистента?', { text: late.length ? `После правки это уже меняли (${late.length} ${plural(late.length, 'значение', 'значения', 'значений')}). Вернуть всё равно?` : 'Всё, что от этого зависит, пересчитается.', yes: 'Вернуть' }))) return;
+    await save(async () => { take(await store.revertEdit(e)); }, 'Вернул как было');
   },
   'edits-seen': async () => { const ids = S.db.editLog.filter((e) => !e.seen).map((e) => e.id); if (ids.length) await save(async () => { S.db.editLog = await store.seenEdits(ids); }, 'Отмечено'); },
+  // склад
+  'stock-new': (d) => { S.op = { id: newId(), kind: d.v || 'count', date: today(), sku: d.sku || '', qty: null, note: '' }; openSheet(V.stockForm(S)); },
+  'stock-del': async (d) => { if (await ask('Удалить запись склада?', { text: 'Остаток пересчитается без неё.', yes: 'Удалить', danger: true })) await save(async () => { S.db.stock = await store.saveStock((l) => l.filter((x) => x.id !== d.id)); }, 'Запись удалена'); },
+  'stock-base': async () => {
+    const l = S.db.products.filter((p) => !S.db.stock.some((x) => x.kind === 'count' && x.sku === p.sku));
+    if (!l.length) return toast('Точка отсчёта есть у всех товаров');
+    if (!(await ask(`Взять остатки Маркета за точку отсчёта у ${l.length} ${plural(l.length, 'товара', 'товаров', 'товаров')}?`, { text: 'Моржа начнёт считать приход и расход с сегодняшнего дня. Где на полке на самом деле другое число, потом впишите инвентаризацию.', yes: 'Взять' }))) return;
+    const date = today(), id = newId();
+    await save(async () => { S.db.stock = await store.saveStock((s) => [...s, ...l.map((p, i) => ({ id: `${id}-${i + 1}`, date, kind: 'count', sku: p.sku, qty: p.stock || 0, note: 'остаток Маркета' }))]); }, 'Точка отсчёта поставлена');
+  },
+  // постоянные расходы
+  'fixed-add': () => { S.fixed = [...V.fixedDraft(S), { id: newId(), name: '', rub: null, from: today().slice(0, 7), to: null }]; draw({ keep: true }); $$('[data-fx][data-k=name]').at(-1)?.focus(); },
+  'fixed-del': (d) => { S.fixed = V.fixedDraft(S).filter((_, i) => i !== +d.n); draw({ keep: true }); },
+  'fixed-reset': () => { S.fixed = null; draw({ keep: true }); },
+  'text-del': async (d) => { await save(async () => { S.db.settings = await store.saveSettings((s) => { const t = { ...(s.texts || {}) }; delete t[d.v]; return { ...s, texts: t }; }); }, 'Надпись вернули'); },
+  'keys-check': async (d, btn) => {
+    btn.disabled = true;
+    const at = await store.checkKeys();
+    toast('Проверяю ключи, обычно около минуты');
+    for (let i = 0; i < 20 && store; i++) {
+      await new Promise((ok) => setTimeout(ok, i ? 8000 : 15000));
+      const k = await store?.keys().catch(() => null);
+      if (k?.at > at) { S.db.keys = k; draw({ keep: true }); toast('Ключи проверены'); store.share?.(S.db).catch(() => {}); return; }
+    }
+    btn.disabled = false;
+    if (store) toast('Ответа пока нет. Загляните в репу исполнителя, вкладка Actions, «Проверка ключей»', 'bad');
+  },
   demo: () => enter(new Demo(), { demo: true }),
   exit: () => leave(),
   lock: () => leave(),
@@ -358,7 +408,7 @@ const forms = {
   async connect(f) {
     const g = (n) => f.elements[n].value.trim();
     if (g('pin').length < 6) throw new Error('PIN – от 6 знаков');
-    const meta = { owner: g('owner'), data: g('data'), exec: g('exec'), name: g('name') };
+    const meta = { owner: g('owner'), data: g('data'), exec: g('exec'), name: g('name'), till: g('till') || null };
     if (!/^[\w.-]+$/.test(meta.owner + meta.data + meta.exec)) throw new Error('В названиях реп и владельца только латиница, цифры, точка и дефис');
     const st = new Live({ ...meta, token: g('token') });
     await st.check();
@@ -388,7 +438,7 @@ const forms = {
     const x = {
       target: { mode: g('mode'), pct: n('pct', 'Цель', { max: 1000 }) }, tax: { usn: n('usn', 'УСН', { max: 50 }), vat: n('vat', 'НДС', { max: 50 }) }, costMethod: g('costMethod'), extraRub: n('extraRub', 'Упаковка'),
       boost: { mode: g('boostMode'), pct: n('boostPct', 'Буст продаж', { max: 100 }) }, shows: { mode: g('showsMode'), rub: n('showsRub', 'Буст показов') }, loss: { mode: g('lossMode'), rub: n('lossRub', 'Невыкупы') }, undercutRub: n('undercutRub', 'Ниже конкурента'),
-      supply: { lead: n('lead', 'Сколько едет партия', { max: 365 }), cover: n('cover', 'На сколько дней брать', { min: 1, max: 365 }) },
+      supply: { lead: n('lead', 'Сколько едет партия', { max: 365 }), cover: n('cover', 'На сколько дней брать', { min: 1, max: 365 }) }, stockMode: g('stockMode'),
     };
     S.trial = null;
     await save(async () => { S.db.settings = await store.saveSettings((s) => ({ ...s, ...x })); }, 'Расчёт обновлён');
@@ -399,6 +449,18 @@ const forms = {
     const miss = x.blocked.filter((s) => !S.by.has(s));
     if (miss.length && !(await ask('Таких SKU нет в каталоге', { text: miss.slice(0, 5).join(', '), yes: 'Всё равно сохранить' }))) return;
     await save(async () => { S.db.limits = await store.saveLimits((s) => ({ ...s, ...x })); }, x.stop ? 'Стоп-кран включён' : 'Ограничения сохранены');
+  },
+  async stock(f) {
+    const g = (k) => f.elements[k].value.trim(), c = cleanStock({ id: S.op.id, kind: g('kind'), date: g('date'), sku: g('sku'), qty: num(g('qty')), note: g('note') });
+    if (!S.by.has(c.rec.sku)) throw new Error('Такого SKU нет в каталоге');
+    if (c.rec.date > today()) throw new Error('Дата ещё не наступила');
+    if (c.errors.length) throw new Error({ q: 'Сколько штук – целое число', n: 'Напишите, почему списали' }[c.errors[0][0]] || c.errors[0]);
+    if (await save(async () => { S.db.stock = await store.saveStock((l) => [...l.filter((x) => x.id !== c.rec.id), c.rec]); }, 'Записано')) closeSheet();
+  },
+  async fixed() {
+    const { list, errors } = cleanFixed(V.fixedDraft(S).filter((x) => x.name || x.rub != null));
+    if (errors.length) throw new Error(errors[0].replace('rub – ', '').replace('from – ', '').replace('to – ', ''));
+    if (await save(async () => { S.db.settings = await store.saveSettings((s) => ({ ...s, fixed: list })); S.fixed = null; }, 'Постоянные расходы сохранены')) draw({ keep: true });
   },
   async batch() {
     const b = structuredClone(S.batch);
@@ -464,6 +526,7 @@ document.addEventListener('input', (e) => {
   if (d.view === 'q') { S.view.q = t.value; S.limit = 60; retable(); return; }
   if (d.cond != null && d.k === 'v') { S.view.conds[d.cond].v = num(t.value); S.limit = 60; retable(); return; }
   if (d.in === 'q') { S.q = t.value; S.limit = 60; relist(); return; }
+  if (d.fx != null) { S.fixed ||= structuredClone(V.fixedDraft(S)); S.fixed[+d.fx][d.k] = d.k === 'rub' ? num(t.value) : t.value || (d.k === 'to' ? null : ''); return; }
   if (d.rv != null) { S.rvDraft ||= [...V.reviewDraft(S)]; S.rvDraft[+d.rv] = t.value; return; }
   const tr = t.closest('form[data-form=try]');
   if (tr) {
@@ -520,6 +583,8 @@ addEventListener('hashchange', () => {
   closeSheet();
   draw();
 });
+// окна и подсказки рисуются отдельно от страницы: свои надписи нужны и там
+new MutationObserver((l) => { if (S.db && Object.keys(S.db.settings.texts || {}).length) for (const m of l) if (m.addedNodes.length && m.target.isConnected) retext(m.target, S.db.settings.texts); }).observe(document.body, { childList: true, subtree: true });
 let rs;
 addEventListener('resize', () => { clearTimeout(rs); rs = setTimeout(() => { if (S.db && $('.chart') && !$('#sheet').open && !document.activeElement?.matches('input')) draw({ keep: true }); }, 250); });
 addEventListener('keydown', touch);
